@@ -164,6 +164,35 @@ final class ScheduleOwnerTest extends TestCase
     }
 
     /**
+     * A run waits for a process slot after it was claimed, and the schedule can change hands
+     * while it waits. Asked again rather than remembered, so what is given back then is given
+     * back rather than started.
+     */
+    public function testAPlannerIsAskedAgainWhetherTheScheduleIsStillItsToPlan(): void
+    {
+        $cache = new InMemoryCache();
+        $clock = new TestClock();
+
+        $schedule = (new Schedule())
+            ->stateful($cache)
+            ->task(RecurringTask::cron('* * * * *', static fn() => null));
+
+        $generator = new TaskGenerator($schedule, $clock);
+
+        $this->drain($generator);
+        $clock->advance('+1 minute');
+        $this->drain($generator);
+
+        $this->assertTrue($generator->stillOurs());
+
+        // Taken over while the run it handed out was waiting for a process slot.
+        $this->plantOwner($cache, 'default', 'elsewhere/1', $this->at('+2 minutes'), 'rev-of-another-schedule');
+
+        $this->assertFalse($generator->stillOurs());
+        $this->assertTrue($generator->isFenced());
+    }
+
+    /**
      * Startup that failed past the point the schedule was taken on still hands it back, so the
      * next process is not left waiting out the window for one that is no longer running.
      */
@@ -226,6 +255,48 @@ final class ScheduleOwnerTest extends TestCase
         $taken->acquire('rev-of-another-schedule', $this->at('+2 minutes'), $schedule->getReplaceOwnerAfter());
 
         $this->assertEquals($claimed, $this->recordOf($cache, $recurring->getId()));
+    }
+
+    /**
+     * The replacement does not read what the process before it left as its own.
+     *
+     * What a run was admitted under is its task, and a task that was redefined is a task of
+     * another identifier: the record of the one it replaced is left where it is rather than
+     * read as the new one's and carried on under the configuration of the moment.
+     */
+    public function testARedefinedTaskDoesNotReadTheRecordOfTheOneItReplaced(): void
+    {
+        $cache = new InMemoryCache();
+        $clock = new TestClock();
+        $work = static fn() => null;
+
+        $before = RecurringTask::cron('* * * * *', $work);
+        $generator = new TaskGenerator((new Schedule())->stateful($cache)->task($before), $clock);
+
+        $this->drain($generator);
+        $clock->advance('+1 minute');
+        $this->drain($generator);
+
+        $claimed = $this->recordOf($cache, $before->getId());
+
+        $this->assertSame(TaskStatus::Claimed, $claimed[1]);
+
+        // The same work on another trigger, which is another task as far as the records go.
+        $after = RecurringTask::cron('*/5 * * * *', $work);
+
+        $this->assertNotSame($before->getId(), $after->getId());
+
+        $replacement = new TaskGenerator((new Schedule())->stateful($cache)->task($after), $clock);
+
+        $clock->advance('+5 minutes');
+        $this->drain($replacement);
+
+        $this->assertEquals($claimed, $this->recordOf($cache, $before->getId()), 'left where it was');
+        $this->assertNotSame(
+            $claimed[0],
+            $this->recordOf($cache, $after->getId())[0],
+            'the replacement did not carry on from it',
+        );
     }
 
     /**

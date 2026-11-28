@@ -225,6 +225,18 @@ final class TaskGenerator
     }
 
     /**
+     * Whether the schedule is still this process's to plan, asked again rather than remembered.
+     *
+     * A run claimed as the generator was drained may then wait for a process slot, and the
+     * schedule can change hands or change under this process while it waits. What was claimed
+     * is given back rather than started once it has.
+     */
+    public function stillOurs(): bool
+    {
+        return $this->own($this->clock->now());
+    }
+
+    /**
      * Whether the schedule has changed under this process since it took it on. Nothing more is
      * planned once it has: what this process worked out came from a schedule the records no
      * longer belong to.
