@@ -1,0 +1,432 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Yiisoft\Scheduler\Tests;
+
+use ArrayObject;
+use DateTimeImmutable;
+use PHPUnit\Framework\TestCase;
+use RuntimeException;
+use Throwable;
+use Yiisoft\Scheduler\Generator\Checkpoint;
+use Yiisoft\Scheduler\Generator\OwnershipStatus;
+use Yiisoft\Scheduler\Generator\ProcessOwner;
+use Yiisoft\Scheduler\Generator\ScheduleOwnership;
+use Yiisoft\Scheduler\Generator\TaskGenerator;
+use Yiisoft\Scheduler\Handler\CallableTaskHandler;
+use Yiisoft\Scheduler\RecurringTask;
+use Yiisoft\Scheduler\Schedule;
+use Yiisoft\Scheduler\Scheduler;
+use Yiisoft\Scheduler\Tests\Support\InMemoryCache;
+use Yiisoft\Scheduler\TaskContext;
+use Yiisoft\Scheduler\TaskStatus;
+use Yiisoft\Scheduler\Tests\Support\TestClock;
+
+use function hash;
+use function is_array;
+
+/**
+ * What a scheduler does about a schedule being one process's to plan.
+ *
+ * Nothing is planned or handed out before the schedule has been taken on, and a process that is
+ * done with it hands it back for the next one.
+ */
+final class ScheduleOwnerTest extends TestCase
+{
+    public function testAScheduleAnotherProcessIsPlanningRunsNothingHere(): void
+    {
+        $log = self::log();
+        $cache = new InMemoryCache();
+        $clock = new TestClock();
+
+        $scheduler = $this->scheduler($cache, $clock, $log);
+        $scheduler->tick();
+        $clock->advance('+1 minute');
+
+        // The run due now is due to whoever is planning the schedule, which is not this process.
+        $this->plantOwner($cache, 'default', 'elsewhere/1', $this->at('+1 minute'));
+
+        $this->assertSame(0, $scheduler->tick());
+        $this->assertSame([], $log->getArrayCopy());
+        $this->assertNull($scheduler->nextRunDate());
+    }
+
+    public function testATickHandsTheScheduleBackWhenItIsOver(): void
+    {
+        $log = self::log();
+        $cache = new InMemoryCache();
+        $clock = new TestClock();
+
+        $scheduler = $this->scheduler($cache, $clock, $log);
+        $scheduler->tick();
+        $clock->advance('+1 minute');
+        $scheduler->tick();
+
+        $this->assertSame(['task'], $log->getArrayCopy());
+        $this->assertNull($cache->get(ScheduleOwnership::keyFor('default')));
+    }
+
+    public function testALoopKeepsTheScheduleUntilItEnds(): void
+    {
+        $log = self::log();
+        $cache = new InMemoryCache();
+        $clock = new TestClock();
+        /** @var Scheduler|null $scheduler */
+        $scheduler = null;
+
+        $schedule = (new Schedule())
+            ->stateful($cache)
+            ->task(RecurringTask::cron('* * * * *', static function () use ($cache, $log, &$scheduler): void {
+                /** @var mixed $record */
+                $record = $cache->get(ScheduleOwnership::keyFor('default'));
+                $log[] = is_array($record) && ProcessOwner::current() === ($record['owner'] ?? null)
+                    ? 'held'
+                    : 'free';
+
+                $scheduler?->stop();
+            }));
+
+        $scheduler = new Scheduler([$schedule], new CallableTaskHandler(), $clock);
+        $scheduler->tick();
+        $clock->advance('+1 minute');
+        $scheduler->run(0.01, false);
+
+        $this->assertSame(['held'], $log->getArrayCopy(), 'the loop holds the schedule while it runs');
+        $this->assertNull($cache->get(ScheduleOwnership::keyFor('default')), 'handed back once the loop ended');
+    }
+
+    /**
+     * A process whose tasks were replaced under it plans nothing more: what it worked out came
+     * from a schedule the records no longer belong to.
+     */
+    public function testAPlannerWhoseTasksWereReplacedPlansNothingMore(): void
+    {
+        $log = self::log();
+        $cache = new InMemoryCache();
+        $clock = new TestClock();
+
+        $schedule = (new Schedule())
+            ->stateful($cache)
+            ->task(RecurringTask::cron('* * * * *', static function () use ($log): void {
+                $log[] = 'task';
+            }));
+
+        $generator = new TaskGenerator($schedule, $clock);
+
+        $this->drain($generator);
+        $clock->advance('+1 minute');
+
+        $this->assertNotSame([], $this->drain($generator), 'the schedule was taken on');
+        $this->assertFalse($generator->isFenced());
+
+        // What a replacement planning other tasks leaves behind.
+        $this->plantOwner($cache, 'default', 'elsewhere/1', $this->at('+2 minutes'), 'rev-of-another-schedule');
+
+        $clock->advance('+1 minute');
+
+        $this->assertSame([], $this->drain($generator));
+        $this->assertTrue($generator->isFenced());
+        $this->assertNull($generator->getNextRunDate(), 'nothing is due to a planner that was replaced');
+    }
+
+    /**
+     * Taking a schedule over says nothing about the runs the process before it had started.
+     * Those are the checkpoint's to hand back, under the revision they were claimed with.
+     */
+    public function testAChangeOfOwnerLeavesTheRecordsOfTheRunsAlone(): void
+    {
+        $log = self::log();
+        $cache = new InMemoryCache();
+        $clock = new TestClock();
+
+        $task = static function () use ($log): void {
+            $log[] = 'task';
+        };
+
+        $schedule = (new Schedule())->stateful($cache)->task(RecurringTask::cron('* * * * *', $task));
+        $scheduler = new Scheduler([$schedule], new CallableTaskHandler(), $clock);
+
+        $scheduler->tick();
+        $clock->advance('+1 minute');
+        $scheduler->tick();
+
+        $key = $this->taskKey($task);
+        /** @var mixed $before */
+        $before = $cache->get($key);
+
+        $this->assertNotNull($before);
+
+        $taken = new ScheduleOwnership('default', $cache);
+        $taken->acquire('rev-of-another-schedule', $this->at('+2 minutes'), $schedule->getReplaceOwnerAfter());
+
+        $this->assertSame($before, $cache->get($key));
+    }
+
+    /**
+     * A run waits for a process slot after it was claimed, and the schedule can change hands
+     * while it waits. Asked again rather than remembered, so what is given back then is given
+     * back rather than started.
+     */
+    public function testAPlannerIsAskedAgainWhetherTheScheduleIsStillItsToPlan(): void
+    {
+        $cache = new InMemoryCache();
+        $clock = new TestClock();
+
+        $schedule = (new Schedule())
+            ->stateful($cache)
+            ->task(RecurringTask::cron('* * * * *', static fn() => null));
+
+        $generator = new TaskGenerator($schedule, $clock);
+
+        $this->drain($generator);
+        $clock->advance('+1 minute');
+        $this->drain($generator);
+
+        $this->assertTrue($generator->stillOurs());
+
+        // Taken over while the run it handed out was waiting for a process slot.
+        $this->plantOwner($cache, 'default', 'elsewhere/1', $this->at('+2 minutes'), 'rev-of-another-schedule');
+
+        $this->assertFalse($generator->stillOurs());
+        $this->assertTrue($generator->isFenced());
+    }
+
+    /**
+     * Startup that failed past the point the schedule was taken on still hands it back, so the
+     * next process is not left waiting out the window for one that is no longer running.
+     */
+    public function testATickThatFailedStillHandsTheScheduleBack(): void
+    {
+        $cache = new InMemoryCache();
+        $clock = new TestClock();
+
+        $schedule = (new Schedule())
+            ->stateful($cache)
+            ->task(RecurringTask::cron('* * * * *', static function (): void {
+                throw new RuntimeException('Task failed.');
+            }));
+
+        $scheduler = new Scheduler([$schedule], new CallableTaskHandler(), $clock);
+        $scheduler->tick();
+        $clock->advance('+1 minute');
+
+        try {
+            $scheduler->tick();
+            $this->fail('the failing task was expected to end the tick');
+        } catch (Throwable $error) {
+            $this->assertStringContainsString('Task failed.', $error->getMessage());
+        }
+
+        $this->assertNull($cache->get(ScheduleOwnership::keyFor('default')));
+        $this->assertSame(
+            OwnershipStatus::Held,
+            (new ScheduleOwnership('default', $cache))
+                ->acquire('rev-1', $clock->now(), $schedule->getReplaceOwnerAfter()),
+        );
+    }
+
+    /**
+     * A run claimed by a process that never resolved it keeps what it was claimed under. The
+     * process that takes the schedule over writes nothing of its own over that: the claim, its
+     * owner and the moment it was made are the checkpoint's to hand back under the reclaim
+     * window, and they say what the run was admitted under rather than what is configured now.
+     */
+    public function testARunLeftClaimedKeepsItsOwnerThroughAChangeOfOwner(): void
+    {
+        $cache = new InMemoryCache();
+        $clock = new TestClock();
+
+        $recurring = RecurringTask::cron('* * * * *', static fn() => null);
+        $schedule = (new Schedule())->stateful($cache)->task($recurring);
+
+        // Handed out and never resolved, the way a process killed mid-run leaves it.
+        $generator = new TaskGenerator($schedule, $clock);
+        $this->drain($generator);
+        $clock->advance('+1 minute');
+        $this->drain($generator);
+
+        $claimed = $this->recordOf($cache, $recurring->getId());
+
+        $this->assertSame(TaskStatus::Claimed, $claimed[1]);
+        $this->assertSame(ProcessOwner::current(), $claimed[2]);
+
+        $taken = new ScheduleOwnership('default', $cache);
+        $taken->acquire('rev-of-another-schedule', $this->at('+2 minutes'), $schedule->getReplaceOwnerAfter());
+
+        $this->assertEquals($claimed, $this->recordOf($cache, $recurring->getId()));
+    }
+
+    /**
+     * Taking the schedule over is not what hands the runs of the process before it back, and a
+     * replacement does not wait for the processes holding them either: a claim is reclaimable
+     * once its owner is proved gone or its reclaim window has run out, and the replacement
+     * offers it again on the first tick it plans.
+     */
+    public function testAReplacementOffersAgainTheRunsTheProcessBeforeItLeftClaimed(): void
+    {
+        $cache = new InMemoryCache();
+        $clock = new TestClock();
+        $work = static fn() => null;
+        $task = RecurringTask::cron('* * * * *', $work);
+
+        $before = (new Schedule())->stateful($cache)->reclaimAfter(60)->task($task);
+        $generator = new TaskGenerator($before, $clock);
+
+        $this->drain($generator);
+        $clock->advance('+1 minute');
+        $claimed = $this->drain($generator);
+
+        $this->assertCount(1, $claimed);
+
+        // Never resolved: the process holding the run went away with it in hand.
+        $clock->advance('+2 minutes');
+
+        $replacement = new TaskGenerator(
+            (new Schedule())->stateful($cache)->reclaimAfter(60)->task(RecurringTask::cron('* * * * *', $work)),
+            $clock,
+        );
+        $offered = $replacement->getTasks();
+        $dates = [];
+
+        foreach ($offered as $context => $_) {
+            $dates[] = $context->triggeredAt->format('H:i:s');
+        }
+
+        $this->assertContains(
+            $claimed[0]->triggeredAt->format('H:i:s'),
+            $dates,
+            'the run left claimed is offered again',
+        );
+    }
+
+    /**
+     * The replacement does not read what the process before it left as its own.
+     *
+     * What a run was admitted under is its task, and a task that was redefined is a task of
+     * another identifier: the record of the one it replaced is left where it is rather than
+     * read as the new one's and carried on under the configuration of the moment.
+     */
+    public function testARedefinedTaskDoesNotReadTheRecordOfTheOneItReplaced(): void
+    {
+        $cache = new InMemoryCache();
+        $clock = new TestClock();
+        $work = static fn() => null;
+
+        $before = RecurringTask::cron('* * * * *', $work);
+        $generator = new TaskGenerator((new Schedule())->stateful($cache)->task($before), $clock);
+
+        $this->drain($generator);
+        $clock->advance('+1 minute');
+        $this->drain($generator);
+
+        $claimed = $this->recordOf($cache, $before->getId());
+
+        $this->assertSame(TaskStatus::Claimed, $claimed[1]);
+
+        // The same work on another trigger, which is another task as far as the records go.
+        $after = RecurringTask::cron('*/5 * * * *', $work);
+
+        $this->assertNotSame($before->getId(), $after->getId());
+
+        $replacement = new TaskGenerator((new Schedule())->stateful($cache)->task($after), $clock);
+
+        $clock->advance('+5 minutes');
+        $this->drain($replacement);
+
+        $this->assertEquals($claimed, $this->recordOf($cache, $before->getId()), 'left where it was');
+        $this->assertNotSame(
+            $claimed[0],
+            $this->recordOf($cache, $after->getId())[0],
+            'the replacement did not carry on from it',
+        );
+    }
+
+    /**
+     * The record of one task, as the checkpoint reads it back.
+     *
+     * @return array{DateTimeImmutable, TaskStatus, string|null, DateTimeImmutable|null, array<string, array{string, DateTimeImmutable}>}
+     */
+    private function recordOf(InMemoryCache $cache, string $taskId): array
+    {
+        $checkpoint = new Checkpoint('default', $cache);
+        $checkpoint->acquire([$taskId]);
+        $record = $checkpoint->record($taskId);
+        $checkpoint->release();
+
+        $this->assertNotNull($record);
+
+        return $record;
+    }
+
+    /**
+     * @param ArrayObject<int, string> $log
+     */
+    private function scheduler(InMemoryCache $cache, TestClock $clock, ArrayObject $log): Scheduler
+    {
+        $schedule = (new Schedule())
+            ->stateful($cache)
+            ->task(RecurringTask::cron('* * * * *', static function () use ($log): void {
+                $log[] = 'task';
+            }));
+
+        return new Scheduler([$schedule], new CallableTaskHandler(), $clock);
+    }
+
+    /**
+     * The runs a generator hands out, which claims every one of them.
+     *
+     * @return list<TaskContext>
+     */
+    private function drain(TaskGenerator $generator): array
+    {
+        $due = [];
+
+        foreach ($generator->getTasks() as $context => $_) {
+            $due[] = $context;
+        }
+
+        return $due;
+    }
+
+    /**
+     * A record of what the tasks of a test did, in the order they did it.
+     *
+     * @return ArrayObject<int, string>
+     */
+    private static function log(): ArrayObject
+    {
+        return new ArrayObject();
+    }
+
+    private function plantOwner(
+        InMemoryCache $cache,
+        string $schedule,
+        string $owner,
+        DateTimeImmutable $seen,
+        string $revision = 'rev-1',
+    ): void {
+        $cache->set(ScheduleOwnership::keyFor($schedule), [
+            'owner' => $owner,
+            'revision' => $revision,
+            'since' => $seen->format('U.u'),
+            'seen' => $seen->format('U.u'),
+        ]);
+    }
+
+    /** The key the record of one task is kept under, built the way the checkpoint builds it. */
+    private function taskKey(callable $task, string $scheduleName = 'default'): string
+    {
+        return 'yii_schedule_checkpoint_'
+            . hash('xxh3', $scheduleName)
+            . '_'
+            . hash('xxh3', RecurringTask::cron('* * * * *', $task)->getId());
+    }
+
+    private function at(string $modifier = 'now'): DateTimeImmutable
+    {
+        $base = new DateTimeImmutable('2026-01-01 00:00:00+00:00');
+
+        return 'now' === $modifier ? $base : $base->modify($modifier);
+    }
+}
