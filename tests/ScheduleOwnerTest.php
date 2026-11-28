@@ -258,6 +258,49 @@ final class ScheduleOwnerTest extends TestCase
     }
 
     /**
+     * Taking the schedule over is not what hands the runs of the process before it back, and a
+     * replacement does not wait for the processes holding them either: a claim is reclaimable
+     * once its owner is proved gone or its reclaim window has run out, and the replacement
+     * offers it again on the first tick it plans.
+     */
+    public function testAReplacementOffersAgainTheRunsTheProcessBeforeItLeftClaimed(): void
+    {
+        $cache = new InMemoryCache();
+        $clock = new TestClock();
+        $work = static fn() => null;
+        $task = RecurringTask::cron('* * * * *', $work);
+
+        $before = (new Schedule())->stateful($cache)->reclaimAfter(60)->task($task);
+        $generator = new TaskGenerator($before, $clock);
+
+        $this->drain($generator);
+        $clock->advance('+1 minute');
+        $claimed = $this->drain($generator);
+
+        $this->assertCount(1, $claimed);
+
+        // Never resolved: the process holding the run went away with it in hand.
+        $clock->advance('+2 minutes');
+
+        $replacement = new TaskGenerator(
+            (new Schedule())->stateful($cache)->reclaimAfter(60)->task(RecurringTask::cron('* * * * *', $work)),
+            $clock,
+        );
+        $offered = $replacement->getTasks();
+        $dates = [];
+
+        foreach ($offered as $context => $_) {
+            $dates[] = $context->triggeredAt->format('H:i:s');
+        }
+
+        $this->assertContains(
+            $claimed[0]->triggeredAt->format('H:i:s'),
+            $dates,
+            'the run left claimed is offered again',
+        );
+    }
+
+    /**
      * The replacement does not read what the process before it left as its own.
      *
      * What a run was admitted under is its task, and a task that was redefined is a task of

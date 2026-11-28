@@ -461,7 +461,10 @@ recovered, and coordinating planners across servers is a decision of its own.
 
 Which process plans the schedule is not which process holds a run. Taking a schedule over says
 nothing about the runs the process before it had started: those stay claimed under the reclaim
-window and are handed back by the checkpoint, not by the change of owner.
+window and are handed back by the checkpoint, not by the change of owner. A replacement does
+not wait for the processes holding them either. A claim is offered again once its process is
+proved gone or its reclaim window has run out, so the first tick the replacement plans picks up
+what the process before it left behind.
 
 A process is also fenced when the tasks of its schedule change under it, whether its own
 schedule gained or lost a task or another process took the schedule over with tasks of its own.
