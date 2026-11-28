@@ -7,6 +7,10 @@ namespace Yiisoft\Scheduler\Tests;
 use ArrayObject;
 use DateTimeImmutable;
 use PHPUnit\Framework\TestCase;
+use RuntimeException;
+use Throwable;
+use Yiisoft\Scheduler\Generator\Checkpoint;
+use Yiisoft\Scheduler\Generator\OwnershipStatus;
 use Yiisoft\Scheduler\Generator\ProcessOwner;
 use Yiisoft\Scheduler\Generator\ScheduleOwnership;
 use Yiisoft\Scheduler\Generator\TaskGenerator;
@@ -16,6 +20,7 @@ use Yiisoft\Scheduler\Schedule;
 use Yiisoft\Scheduler\Scheduler;
 use Yiisoft\Scheduler\Tests\Support\InMemoryCache;
 use Yiisoft\Scheduler\TaskContext;
+use Yiisoft\Scheduler\TaskStatus;
 use Yiisoft\Scheduler\Tests\Support\TestClock;
 
 use function hash;
@@ -156,6 +161,88 @@ final class ScheduleOwnerTest extends TestCase
         $taken->acquire('rev-of-another-schedule', $this->at('+2 minutes'), $schedule->getReplaceOwnerAfter());
 
         $this->assertSame($before, $cache->get($key));
+    }
+
+    /**
+     * Startup that failed past the point the schedule was taken on still hands it back, so the
+     * next process is not left waiting out the window for one that is no longer running.
+     */
+    public function testATickThatFailedStillHandsTheScheduleBack(): void
+    {
+        $cache = new InMemoryCache();
+        $clock = new TestClock();
+
+        $schedule = (new Schedule())
+            ->stateful($cache)
+            ->task(RecurringTask::cron('* * * * *', static function (): void {
+                throw new RuntimeException('Task failed.');
+            }));
+
+        $scheduler = new Scheduler([$schedule], new CallableTaskHandler(), $clock);
+        $scheduler->tick();
+        $clock->advance('+1 minute');
+
+        try {
+            $scheduler->tick();
+            $this->fail('the failing task was expected to end the tick');
+        } catch (Throwable $error) {
+            $this->assertStringContainsString('Task failed.', $error->getMessage());
+        }
+
+        $this->assertNull($cache->get(ScheduleOwnership::keyFor('default')));
+        $this->assertSame(
+            OwnershipStatus::Held,
+            (new ScheduleOwnership('default', $cache))
+                ->acquire('rev-1', $clock->now(), $schedule->getReplaceOwnerAfter()),
+        );
+    }
+
+    /**
+     * A run claimed by a process that never resolved it keeps what it was claimed under. The
+     * process that takes the schedule over writes nothing of its own over that: the claim, its
+     * owner and the moment it was made are the checkpoint's to hand back under the reclaim
+     * window, and they say what the run was admitted under rather than what is configured now.
+     */
+    public function testARunLeftClaimedKeepsItsOwnerThroughAChangeOfOwner(): void
+    {
+        $cache = new InMemoryCache();
+        $clock = new TestClock();
+
+        $recurring = RecurringTask::cron('* * * * *', static fn() => null);
+        $schedule = (new Schedule())->stateful($cache)->task($recurring);
+
+        // Handed out and never resolved, the way a process killed mid-run leaves it.
+        $generator = new TaskGenerator($schedule, $clock);
+        $this->drain($generator);
+        $clock->advance('+1 minute');
+        $this->drain($generator);
+
+        $claimed = $this->recordOf($cache, $recurring->getId());
+
+        $this->assertSame(TaskStatus::Claimed, $claimed[1]);
+        $this->assertSame(ProcessOwner::current(), $claimed[2]);
+
+        $taken = new ScheduleOwnership('default', $cache);
+        $taken->acquire('rev-of-another-schedule', $this->at('+2 minutes'), $schedule->getReplaceOwnerAfter());
+
+        $this->assertEquals($claimed, $this->recordOf($cache, $recurring->getId()));
+    }
+
+    /**
+     * The record of one task, as the checkpoint reads it back.
+     *
+     * @return array{DateTimeImmutable, TaskStatus, string|null, DateTimeImmutable|null, array<string, array{string, DateTimeImmutable}>}
+     */
+    private function recordOf(InMemoryCache $cache, string $taskId): array
+    {
+        $checkpoint = new Checkpoint('default', $cache);
+        $checkpoint->acquire([$taskId]);
+        $record = $checkpoint->record($taskId);
+        $checkpoint->release();
+
+        $this->assertNotNull($record);
+
+        return $record;
     }
 
     /**

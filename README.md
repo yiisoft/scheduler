@@ -441,8 +441,7 @@ found by its name with the differences a retyped name picks up taken out, so `re
 A process that stops hands the schedule back, which includes a `schedule:run` that ends when
 its tick is over. One that is killed leaves the record behind, and the next process takes over
 as soon as it can prove that process is gone. Only a process of the same host can be asked
-about, and only with ext-posix, so an owner that went away on another server is replaced once
-the window runs out instead:
+about, and only with ext-posix. Everything else is left to a window:
 
 ```php
 $schedule->replaceOwnerAfter(300); // or a DateInterval
@@ -451,6 +450,14 @@ $schedule->replaceOwnerAfter(300); // or a DateInterval
 The window defaults to a day, the same as the reclaim window, and for the same reason: it has
 to outlast the longest a tick can take, because a process still working its way through one has
 not been heard from either, and replacing it would put two processes on one schedule.
+
+This is a contract between the processes reading one state, and it is as exclusive as the lock
+of the schedule makes it. With `lock()` the read and the write that settle an owner are one
+step. Without one they are two, and two processes starting at the same moment can both find the
+schedule free; the record is read back to settle which of them it names, which narrows that
+window rather than closing it. Nor does any of it make this failover between servers: a process
+on another host cannot be asked about at all, so a schedule held there is waited out rather than
+recovered, and coordinating planners across servers is a decision of its own.
 
 Which process plans the schedule is not which process holds a run. Taking a schedule over says
 nothing about the runs the process before it had started: those stay claimed under the reclaim

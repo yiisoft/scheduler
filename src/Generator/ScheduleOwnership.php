@@ -41,6 +41,14 @@ use function trim;
  * a schedule over says nothing about the tasks a dead owner had started, which stay claimed
  * until the checkpoint hands them back.
  *
+ * This is a contract between the processes reading one state, and it is exactly as exclusive as
+ * the lock of the schedule makes it. With {@see Schedule::lock()} the read and the write that
+ * settle an owner are one step. Without one they are two, and two processes starting at the same
+ * moment can both find the schedule free; the record is read back to settle which of them it
+ * names, which narrows that window rather than closing it. Proving that a process of another
+ * host is gone is not something this can do either, so a window is what bounds the wait there.
+ * Neither of those makes this failover between servers, which is a decision of its own.
+ *
  * @internal
  *
  * @phpstan-type Record = array{owner: string, revision: string, since: string, seen: string}
@@ -104,16 +112,7 @@ final class ScheduleOwnership
                 return OwnershipStatus::Held;
             }
 
-            $this->write([
-                'owner' => $me,
-                'revision' => $revision,
-                'since' => $continuing ? $record['since'] : self::stamp($now),
-                'seen' => self::stamp($now),
-            ]);
-
-            $this->pinned = $revision;
-
-            return OwnershipStatus::Held;
+            return $this->takeOver($revision, $now, $continuing ? $record['since'] : self::stamp($now));
         });
     }
 
@@ -253,12 +252,37 @@ final class ScheduleOwnership
             return OwnershipStatus::Taken;
         }
 
+        return $this->takeOver($revision, $now, self::stamp($now));
+    }
+
+    /**
+     * Writes this process in as the owner and reads the record back, which is what decides it.
+     *
+     * The read and the write are one step only as far as the schedule lock makes them one. A
+     * schedule without a lock has no way to make them one at all: PSR-16 cannot be asked to
+     * write a value only where it still holds the one that was read, so two processes starting
+     * at the same moment can both find the schedule free. Reading the record back settles which
+     * of them it names, and leaves a window only as wide as the gap between one process's write
+     * and the other's read. {@see Schedule::lock()} is what closes it.
+     */
+    private function takeOver(string $revision, DateTimeImmutable $now, string $since): OwnershipStatus
+    {
+        $me = ProcessOwner::current();
+
         $this->write([
-            'owner' => ProcessOwner::current(),
+            'owner' => $me,
             'revision' => $revision,
-            'since' => self::stamp($now),
+            'since' => $since,
             'seen' => self::stamp($now),
         ]);
+
+        $written = $this->read();
+
+        if (null === $written || $written['owner'] !== $me) {
+            $this->pinned = null;
+
+            return OwnershipStatus::Taken;
+        }
 
         $this->pinned = $revision;
 
