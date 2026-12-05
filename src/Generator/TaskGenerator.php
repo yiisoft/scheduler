@@ -8,7 +8,9 @@ use DateInterval;
 use DateTimeImmutable;
 use Psr\Clock\ClockInterface;
 use Yiisoft\Scheduler\Exception\LogicException;
+use WeakMap;
 use Yiisoft\Scheduler\Ledger\ExecutionIdentity;
+use Yiisoft\Scheduler\Ledger\ExecutionRecord;
 use Yiisoft\Scheduler\RecurringTask;
 use Yiisoft\Scheduler\Schedule;
 use Yiisoft\Scheduler\TaskContext;
@@ -17,10 +19,6 @@ use Yiisoft\Scheduler\TaskStatus;
 use function array_map;
 use function count;
 use function end;
-use function hash;
-use function implode;
-use function sprintf;
-use function strlen;
 
 /**
  * Computes which tasks of a schedule are due, in run order.
@@ -59,6 +57,8 @@ final class TaskGenerator
 
     private ?TriggerHeap $heap = null;
     private int $heapRevision = -1;
+    /** @var WeakMap<TaskContext, ExecutionRecord> */
+    private WeakMap $executions;
     private readonly Checkpoint $checkpoint;
     /** @var array<string, int> Task id to insertion index, ordering the runs of a shared due time. */
     private array $indices = [];
@@ -68,6 +68,7 @@ final class TaskGenerator
         private readonly ClockInterface $clock,
     ) {
         $this->checkpoint = new Checkpoint($schedule->getName(), $schedule->getState(), $schedule->getLock());
+        $this->executions = new WeakMap();
     }
 
     public function getSchedule(): Schedule
@@ -96,7 +97,7 @@ final class TaskGenerator
             // it is built, and a task added to the schedule afterwards is still emitted by this
             // tick. An occurrence admitted under a revision that does not describe its own task
             // would send recovery back to the wrong configuration.
-            $revision = self::revisionOf($this->schedule->tasks());
+            $revision = $this->schedule->revision();
 
             while (!$heap->isEmpty() && $heap->top()[0] <= $now) {
                 $entry = $heap->extract();
@@ -146,9 +147,13 @@ final class TaskGenerator
                 // past it: nothing may acknowledge scheduling progress past an occurrence whose
                 // record is not durable yet. A ledger that cannot write throws, the checkpoint
                 // is not reached, and the occurrence stays due for the next process.
-                $this->admit($task->getId(), $time, $now, $revision);
+                $execution = $this->admit($task->getId(), $time, $now, $revision);
 
                 $context = new TaskContext($this->schedule->getName(), $task->getId(), $task->getTrigger(), $time, $nextTime);
+
+                if (null !== $execution) {
+                    $this->executions[$context] = $execution;
+                }
 
                 // Taken rather than due for anyone reading the schedule while this run is in
                 // flight. resolve() says what became of it, release() gives it back.
@@ -211,13 +216,24 @@ final class TaskGenerator
      *
      * @return bool Whether the run is still this process's to start.
      */
+    /**
+     * The ledger record a run was admitted under, as admission returned it, or null when the
+     * schedule keeps no ledger.
+     *
+     * Held for as long as the context is, and no longer.
+     */
+    public function execution(TaskContext $context): ?ExecutionRecord
+    {
+        return $this->executions[$context] ?? null;
+    }
+
     public function markStarted(TaskContext $context): bool
     {
         return $this->checkpoint->markStarted($context->taskId, $context->triggeredAt, $this->clock->now());
     }
 
     /**
-     * Hands the claim of a forked run over to the child process that is executing it.
+     * Hands the claim of a run over to the worker process that is executing it.
      */
     public function assignChildOwner(TaskContext $context, int $pid): void
     {
@@ -263,51 +279,19 @@ final class TaskGenerator
         DateTimeImmutable $occurrence,
         DateTimeImmutable $now,
         string $sourceRevision,
-    ): void {
+    ): ?ExecutionRecord {
         $ledger = $this->schedule->getLedger();
 
         if (null === $ledger) {
-            return;
+            return null;
         }
 
-        $ledger->admit(
+        return $ledger->admit(
             new ExecutionIdentity($this->schedule->getName(), $taskId, $occurrence),
             $sourceRevision,
             $now,
             $now->add(new DateInterval(self::RECOVERY_WINDOW)),
         );
-    }
-
-    /**
-     * What a schedule is, as one value: each task's identifier and what that identifier stands
-     * for.
-     *
-     * The identifiers alone would not say it. One generated from the task describes it already,
-     * but a task given an identifier of its own with {@see RecurringTask::withId()} keeps that
-     * identifier when its trigger or its work changes, and a revision read from identifiers
-     * would call the new configuration the old one.
-     *
-     * Each part is written with its length in front of it, so that no two different lists of
-     * identifiers and definitions are written out the same way. Two tasks that describe
-     * themselves alike are still alike here: this is as exact as
-     * {@see RecurringTask::getDefinition()} and no more.
-     *
-     * @param list<RecurringTask> $tasks
-     */
-    private static function revisionOf(array $tasks): string
-    {
-        $described = array_map(
-            static fn(RecurringTask $task): string => sprintf(
-                '%d:%s:%d:%s',
-                strlen($task->getId()),
-                $task->getId(),
-                strlen($task->getDefinition()),
-                $task->getDefinition(),
-            ),
-            $tasks,
-        );
-
-        return hash('xxh3', implode(',', $described));
     }
 
     private function heap(): TriggerHeap

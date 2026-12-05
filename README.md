@@ -178,32 +178,16 @@ or as a daemon:
 php yii schedule:work
 ```
 
-The daemon sleeps until the next scheduled run instead of polling on a fixed interval, and
-(with `ext-pcntl`) forks a child process per due task, so tasks sharing a due time run in
-parallel instead of blocking one another. Pass `--sequential` to run due tasks one after
-another as before, or `--max-processes` to cap how many run at once.
+The daemon sleeps until the next scheduled run instead of polling on a fixed interval. Given a
+worker command and a ledger (see [Worker processes](#worker-processes)), it starts a fresh worker
+process per due task, so tasks sharing a due time run in parallel instead of blocking one
+another. Without either, it runs due tasks one after another and says so once in the log. Pass
+`--sequential` to run them one after another anyway, or `--max-processes` to cap how many run at
+once.
 
 A failing task does not stop the daemon: the failure goes to the `FailureEvent` listeners
 and to the log as an error, while the other tasks carry on. Make sure the application has a
 PSR-3 logger, or handle `FailureEvent`, to hear about it.
-
-A few things to know about the forked mode:
-
-- a task's return value cannot cross the process boundary, so `PostRunEvent` and the `after`
-  listeners receive `null` as the result; a failure is reported as the child's exit status;
-- a child inherits the parent's open connections and sockets, so a task that talks to a
-  database or similar should acquire its own connection rather than reuse one opened before
-  the fork — or push the work to the queue, which is fast enough to do in the parent. To keep
-  the parent's own resources out of it, the child does not go through PHP's shutdown at all:
-  no destructors, no `register_shutdown_function` callbacks, its own included, so a task that
-  needs to clean up after itself should do so before it returns;
-- a task whose previous run is still going is skipped instead of being started a second time,
-  so one that takes longer than its own interval cannot pile up a process per due time.
-  `--max-processes` caps the total as well: once that many are running, the next due task
-  waits for a slot instead of being started alongside them;
-- stopping the daemon asks the running tasks to stop with `SIGTERM` and waits five seconds for
-  them before resorting to `SIGKILL`. That needs `ext-posix`; without it they are left running,
-  to finish on their own.
 
 `schedule:run` exits between runs, so a persisted checkpoint is the only way for it to tell
 which runs already happened: it requires a stateful schedule and reports an error without one.
@@ -271,6 +255,100 @@ never puts it off, so a claim whose process is still there is taken back once th
 out as well. A process being alive is no promise that the run is: a pid is given to something
 else once the process it belonged to is gone, and a claim waiting on one of those would stand
 forever.
+
+## Worker processes
+
+A worker is a new PHP process started with a command the application configures, not a copy of
+the daemon. It builds its own application, opens its own connections, and shares nothing with
+the daemon but standard output and error. The command is configured rather than worked out from
+the running daemon, because the daemon's binary and script alone would drop the `-d` flags and
+ini settings it was started with.
+
+Workers need a ledger: a worker runs a task only when the ledger holds that run as launched in
+that very process, under the attempt it was handed. The daemon admits the run, claims it,
+starts the worker and records the launch, and only then hands the worker its envelope on
+standard input: a small JSON object naming the execution and the attempt, nothing else. The
+worker then checks, in this order, before it runs anything:
+
+1. the envelope's shape and size, before anything of the application is built;
+2. the ledger: the attempt is the current one, its launch is recorded as started, and the
+   process it was recorded for is this one;
+3. the schedule it loads reads the same as the one the run was admitted under. A worker that
+   loaded a changed configuration does not run the task under it.
+
+A worker refused at any step exits without running the task, with one of the `Worker::EXIT_*`
+codes, and the daemon reports it as a failure. The outcome the worker records in the ledger is
+what the daemon reports once the worker is gone. The exit status is only evidence that the
+process ended, so a worker that dies without recording an outcome is a failure, and its record
+stays open for recovery.
+
+With the Yii configuration, register a ledger in the container and set the command:
+
+```php
+// config/params.php
+'yiisoft/scheduler' => [
+    'workerCommand' => ['/usr/bin/php', '-d', 'memory_limit=512M', '/app/yii', 'schedule:worker'],
+],
+
+// config/di.php
+LedgerCommandInterface::class => static fn(ConnectionInterface $db) => new DbLedger($db),
+```
+
+Without a framework, the worker entrypoint reads its envelope first and builds the schedule and
+the handler only once the ledger agrees:
+
+```php
+// worker.php
+require __DIR__ . '/vendor/autoload.php';
+
+try {
+    $envelope = WorkerEnvelope::read(STDIN);
+} catch (InvalidWorkerEnvelopeException) {
+    exit(Worker::EXIT_INVALID_ENVELOPE);
+}
+
+$worker = new Worker(new DbLedger($connection), new SystemClock(), $logger);
+
+exit($worker->run(
+    $envelope,
+    static fn(string $name): ?Schedule => buildSchedule($name),
+    static fn(): TaskHandlerInterface => buildHandler(),
+));
+```
+
+and the daemon is given the command that runs it:
+
+```php
+$scheduler = new Scheduler(
+    [$schedule->ledger($ledger)],
+    $handler,
+    $clock,
+    $dispatcher,
+    $logger,
+    new WorkerLauncher(['/usr/bin/php', __DIR__ . '/worker.php']),
+);
+```
+
+Closures work as tasks of a worker as long as the worker builds them from the same file the
+daemon does: a closure is identified by the file and line it is written on.
+
+A few more things to know:
+
+- a task's return value cannot cross the process boundary, so `PostRunEvent` and the `after`
+  listeners receive `null` as the result. The `before` listeners and `PreRunEvent` run in the
+  daemon, so cancelling a run never starts a process;
+- a task whose previous run is still going is skipped instead of being started a second time,
+  so one that takes longer than its own interval cannot pile up a process per due time.
+  `--max-processes` caps the total as well: once that many are running, the next due task
+  waits for a slot instead of being started alongside them;
+- stopping the daemon asks the running workers to stop with `SIGTERM` and waits five seconds
+  for them before resorting to `SIGKILL`. A worker owns its own process and nothing else: what
+  the task started in turn is the task's to stop;
+- a worker outlives a daemon that dies. It still holds the run it was launched for and records
+  its outcome, and its process stays held in the ledger, since nobody was left to see it end;
+- the worker is named after its run, `scheduler worker: task report of schedule default at
+  2026-01-01T00:01:00+00:00, attempt 1`, so `ps` tells workers apart. The name proves nothing:
+  the ledger is what says which process holds which run.
 
 ## Without a framework
 

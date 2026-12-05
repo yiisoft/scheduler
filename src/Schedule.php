@@ -11,8 +11,13 @@ use Yiisoft\Scheduler\Lock\LockInterface;
 use Yiisoft\Scheduler\Lock\MutexLock;
 use Throwable;
 use Yiisoft\Scheduler\Ledger\LedgerCommandInterface;
+use Yiisoft\Scheduler\Ledger\LedgerQueryInterface;
 
 use function array_key_exists;
+use function array_map;
+use function hash;
+use function implode;
+use function strlen;
 use function is_int;
 use function max;
 use function array_values;
@@ -27,7 +32,7 @@ final class Schedule
     private array $tasks = [];
     private ?LockInterface $lock = null;
     private ?CacheInterface $state = null;
-    private ?LedgerCommandInterface $ledger = null;
+    private (LedgerCommandInterface&LedgerQueryInterface)|null $ledger = null;
     private bool $onlyLastMissedRun = false;
     private ?DateInterval $reclaimAfter = null;
     /** @var list<callable(TaskContext, RecurringTask): void> */
@@ -71,6 +76,48 @@ final class Schedule
         return array_values($this->tasks);
     }
 
+    /**
+     * The task of the given id, or null when the schedule has none.
+     */
+    public function getTask(string $id): ?RecurringTask
+    {
+        return $this->tasks[$id] ?? null;
+    }
+
+    /**
+     * What the schedule is, as one value: each task's identifier and what that identifier stands
+     * for.
+     *
+     * An occurrence is admitted under this, and a worker runs it only under a schedule that
+     * still reads the same: a worker that loaded a different configuration would otherwise run
+     * whatever the task's identifier stands for now rather than what was admitted.
+     *
+     * The identifiers alone would not say it. One generated from the task describes it already,
+     * but a task given an identifier of its own with {@see RecurringTask::withId()} keeps that
+     * identifier when its trigger or its work changes, and a revision read from identifiers
+     * would call the new configuration the old one.
+     *
+     * Each part is written with its length in front of it, so that no two different lists of
+     * identifiers and definitions are written out the same way. Two tasks that describe
+     * themselves alike are still alike here: this is as exact as
+     * {@see RecurringTask::getDefinition()} and no more.
+     */
+    public function revision(): string
+    {
+        $described = array_map(
+            static fn(RecurringTask $task): string => sprintf(
+                '%d:%s:%d:%s',
+                strlen($task->getId()),
+                $task->getId(),
+                strlen($task->getDefinition()),
+                $task->getDefinition(),
+            ),
+            $this->tasks(),
+        );
+
+        return hash('xxh3', implode(',', $described));
+    }
+
     public function getName(): string
     {
         return $this->name;
@@ -97,7 +144,7 @@ final class Schedule
      * occurrence is emitted before its record is written, so a process that dies between the
      * two leaves work the ledger knows about rather than work nothing remembers.
      */
-    public function ledger(LedgerCommandInterface $ledger): static
+    public function ledger(LedgerCommandInterface&LedgerQueryInterface $ledger): static
     {
         $this->ledger = $ledger;
 
@@ -211,7 +258,7 @@ final class Schedule
     /**
      * @internal
      */
-    public function getLedger(): ?LedgerCommandInterface
+    public function getLedger(): (LedgerCommandInterface&LedgerQueryInterface)|null
     {
         return $this->ledger;
     }

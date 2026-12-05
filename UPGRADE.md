@@ -5,6 +5,19 @@ application when you upgrade the package from one version to another.
 
 ## 1.0.0
 
+- `schedule:work` no longer forks a process per due task, and `ext-pcntl` alone no longer makes
+  it run tasks in parallel. It starts a fresh worker process instead, which needs a ledger on the
+  schedule and a worker command: in the Yii configuration, a `LedgerCommandInterface` registered
+  in the container and `workerCommand` in the `yiisoft/scheduler` params, e.g.
+  `['/usr/bin/php', '/app/yii', 'schedule:worker']`; without one, `Scheduler` takes a
+  `WorkerLauncher` as its sixth argument. Without either, due tasks run one after another and a
+  warning is logged once. A task that relied on sharing the daemon's memory or connections has to
+  build what it needs itself.
+
+- `Schedule::ledger()` takes a ledger that can be read as well as written,
+  `LedgerCommandInterface&LedgerQueryInterface`, since workers read back what was recorded.
+  `InMemoryLedger` and `DbLedger` are both.
+
 - `Schedule::lock()` takes a `Yiisoft\Scheduler\Lock\LockInterface` rather than a
   `Yiisoft\Mutex\MutexInterface`, so a schedule can be locked without installing yiisoft/mutex.
   Wrap an existing mutex: `->lock(new MutexLock($mutex))`. `Schedule::getMutex()` is renamed to

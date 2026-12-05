@@ -17,8 +17,11 @@ use Yiisoft\Scheduler\Schedule;
 use Yiisoft\Scheduler\Scheduler;
 use Yiisoft\Queue\QueueProducerInterface;
 use Yiisoft\Scheduler\RecurringTask;
+use Yiisoft\Scheduler\Ledger\LedgerCommandInterface;
+use Yiisoft\Scheduler\Ledger\LedgerQueryInterface;
+use Yiisoft\Scheduler\Worker\WorkerLauncher;
 
-/** @var array{'yiisoft/scheduler': array{tasks: iterable<RecurringTask>}} $params */
+/** @var array{'yiisoft/scheduler': array{tasks: iterable<RecurringTask>, workerCommand?: list<string>|null}} $params */
 
 return [
     ClockInterface::class => SystemClock::class,
@@ -69,6 +72,17 @@ return [
             $schedule->stateful($cache);
         }
 
+        // Workers run only what the ledger says they hold, so the schedule keeps one wherever
+        // the application registered one that can be both written and read.
+        if ($container->has(LedgerCommandInterface::class)) {
+            /** @var mixed $ledger */
+            $ledger = $container->get(LedgerCommandInterface::class);
+
+            if ($ledger instanceof LedgerCommandInterface && $ledger instanceof LedgerQueryInterface) {
+                $schedule->ledger($ledger);
+            }
+        }
+
         foreach ($params['yiisoft/scheduler']['tasks'] as $task) {
             $schedule->task($task);
         }
@@ -84,6 +98,9 @@ return [
         /** @var LoggerInterface|null $logger */
         $logger = $container->has(LoggerInterface::class) ? $container->get(LoggerInterface::class) : null;
 
-        return new Scheduler([$schedule], $handler, $clock, $dispatcher, $logger);
+        $command = $params['yiisoft/scheduler']['workerCommand'] ?? null;
+        $workers = null === $command ? null : new WorkerLauncher($command);
+
+        return new Scheduler([$schedule], $handler, $clock, $dispatcher, $logger, $workers);
     },
 ];

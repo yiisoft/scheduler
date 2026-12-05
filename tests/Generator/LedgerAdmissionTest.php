@@ -16,6 +16,7 @@ use Yiisoft\Scheduler\Ledger\InMemoryLedger;
 use Yiisoft\Scheduler\Ledger\LaunchDescription;
 use Yiisoft\Scheduler\Ledger\LaunchFact;
 use Yiisoft\Scheduler\Ledger\LedgerCommandInterface;
+use Yiisoft\Scheduler\Ledger\LedgerQueryInterface;
 use Yiisoft\Scheduler\Ledger\ProcessObservation;
 use Yiisoft\Scheduler\Ledger\TransitionResult;
 use Yiisoft\Scheduler\RecurringTask;
@@ -200,7 +201,7 @@ final class LedgerAdmissionTest extends TestCase
         return $admitted[0]->sourceRevision;
     }
 
-    private function schedule(InMemoryCache $cache, LedgerCommandInterface $ledger, RecurringTask $task): Schedule
+    private function schedule(InMemoryCache $cache, LedgerCommandInterface&LedgerQueryInterface $ledger, RecurringTask $task): Schedule
     {
         return (new Schedule())
             ->stateful($cache)
@@ -212,8 +213,23 @@ final class LedgerAdmissionTest extends TestCase
 /**
  * A ledger that cannot write, which is how a store that is down behaves.
  */
-final class UnwritableLedger implements LedgerCommandInterface
+final class UnwritableLedger implements LedgerCommandInterface, LedgerQueryInterface
 {
+    public function find(ExecutionIdentity $identity): ?ExecutionRecord
+    {
+        return null;
+    }
+
+    public function unresolved(string $source, int $limit, ?ExecutionIdentity $after = null): array
+    {
+        return [];
+    }
+
+    public function holdingProcess(string $source, int $limit, ?ExecutionIdentity $after = null): array
+    {
+        return [];
+    }
+
     public function admit(
         ExecutionIdentity $identity,
         string $sourceRevision,

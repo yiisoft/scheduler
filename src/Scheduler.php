@@ -18,43 +18,41 @@ use Yiisoft\Scheduler\Exception\LogicException;
 use Yiisoft\Scheduler\Exception\RuntimeException;
 use Yiisoft\Scheduler\Generator\TaskGenerator;
 use Yiisoft\Scheduler\Handler\TaskHandlerInterface;
+use Yiisoft\Scheduler\Exception\WorkerLaunchException;
+use Yiisoft\Scheduler\Ledger\ExecutionOutcome;
+use Yiisoft\Scheduler\Ledger\ExecutionPhase;
+use Yiisoft\Scheduler\Ledger\ExecutionRecord;
+use Yiisoft\Scheduler\Ledger\LaunchFact;
+use Yiisoft\Scheduler\Ledger\LedgerCommandInterface;
+use Yiisoft\Scheduler\Ledger\ProcessObservation;
+use Yiisoft\Scheduler\Worker\Worker;
+use Yiisoft\Scheduler\Worker\WorkerEnvelope;
+use Yiisoft\Scheduler\Worker\WorkerHandle;
+use Yiisoft\Scheduler\Worker\WorkerLauncher;
 
+use function array_filter;
 use function array_key_exists;
 use function array_keys;
 use function array_slice;
 use function array_map;
-use function cli_set_process_title;
+use function array_values;
 use function count;
-use function extension_loaded;
-use function function_exists;
-use function flush;
 use function hrtime;
-use function in_array;
-use function is_executable;
 use function max;
 use function min;
-use function ob_end_clean;
-use function ob_get_level;
 use function sprintf;
 use function usleep;
-
-use const SIGCHLD;
-use const SIGINT;
-use const SIGKILL;
-use const SIGTERM;
-use const SIG_BLOCK;
-use const SIG_DFL;
-use const SIG_UNBLOCK;
-use const WNOHANG;
-use const PHP_OS_FAMILY;
 
 /**
  * Runs the due tasks of one or more schedules.
  *
  * Use tick() for a single pass (e.g. from a system cron entry) or run() for a daemon loop.
  * The daemon loop sleeps until the next scheduled run instead of polling on a fixed interval
- * and, when ext-pcntl is available, forks a child process per due task so tasks sharing a due
- * time start together instead of blocking one another.
+ * and, given a {@see WorkerLauncher} and a schedule with a ledger, starts a fresh worker process
+ * per due task so tasks sharing a due time start together instead of blocking one another.
+ *
+ * A worker is a new PHP process, not a copy of this one: it builds its own application, opens
+ * its own connections, and inherits nothing of the planner but standard output and error.
  */
 final class Scheduler
 {
@@ -64,13 +62,12 @@ final class Scheduler
     private const TERMINATION_TIMEOUT_SECONDS = 5;
 
     /**
-     * What a finished child hands the process image over to, so PHP's shutdown never runs on
-     * the parent's resources. Required by POSIX to be at this path.
+     * How long a killed worker is waited for before it is given up on as uncollected.
      */
-    private const EXIT_SHELL = '/bin/sh';
+    private const KILL_WAIT_SECONDS = 1;
 
     /**
-     * The longest the loop sleeps in one go while children are still running. SIGCHLD does
+     * The longest the loop sleeps in one go while workers are still running. SIGCHLD does
      * not interrupt the sleep unless a handler is registered for it, so with a far-away next
      * run the loop has to come back by itself to collect the finished ones.
      */
@@ -79,8 +76,18 @@ final class Scheduler
     /** @var array<string, TaskGenerator> */
     private array $generators = [];
     private bool $shouldStop = false;
-    /** @var array<int, array{RecurringTask, TaskContext}> Child process id to its task and context. */
+    /**
+     * @var array<int, array{RecurringTask, TaskContext, WorkerHandle, ExecutionRecord}> Worker
+     * process id to its task, its run, its handle and the record it was launched under.
+     */
     private array $children = [];
+    /**
+     * @var list<WorkerHandle> Workers let go without an envelope, collected so that they do
+     * not linger as zombies. Nothing is recorded about them: none of them ran anything.
+     */
+    private array $abandoned = [];
+    /** @var array<string, true> The warnings given once per process, by what they are about. */
+    private array $warned = [];
     private bool $terminating = false;
     /**
      * Whether run() is driving the ticks. A task failure is then only logged, not thrown:
@@ -100,6 +107,7 @@ final class Scheduler
         private readonly ClockInterface $clock,
         private readonly ?EventDispatcherInterface $dispatcher = null,
         ?LoggerInterface $logger = null,
+        private readonly ?WorkerLauncher $workers = null,
     ) {
         $this->logger = $logger ?? new NullLogger();
 
@@ -124,10 +132,12 @@ final class Scheduler
      * A task failure that no listener ignored does not stop the tick: the remaining due tasks
      * still run, and the first such failure is thrown once they did.
      *
-     * @param bool $concurrent Fork a child process per due task, so tasks due at the same time
-     * run in parallel instead of blocking one another. Requires ext-pcntl; without it the tasks
-     * run one after another as before. A task failure then surfaces as a RuntimeException about
-     * the child exit status when the child is reaped, and the PostRunEvent result is null
+     * @param bool $concurrent Start a fresh worker process per due task, so tasks due at the same
+     * time run in parallel instead of blocking one another. Requires a {@see WorkerLauncher} and,
+     * per schedule, a ledger: a worker runs only what the ledger says it holds. Without the
+     * launcher the tasks run one after another, and so do the tasks of a schedule without a
+     * ledger; either is logged once as a warning. A task failure then surfaces as a
+     * RuntimeException when the worker is collected, and the PostRunEvent result is null
      * because the outcome cannot cross the process boundary. A task whose previous run is still
      * going is skipped rather than started a second time.
      * @param int|null $maxProcesses The most task processes to have running at once, null for
@@ -136,7 +146,14 @@ final class Scheduler
      */
     public function tick(bool $concurrent = false, ?int $maxProcesses = null): int
     {
-        if (!$concurrent || !self::supportsForking()) {
+        if ($concurrent && null === $this->workers) {
+            $this->warnOnce(
+                'launcher',
+                'Running due tasks one after another: no worker command is configured to start them in processes of their own.',
+            );
+        }
+
+        if (!$concurrent || null === $this->workers) {
             $count = 0;
             $failure = null;
 
@@ -231,7 +248,7 @@ final class Scheduler
                     continue;
                 }
 
-                $this->forkTask($task, $context, $failure);
+                $this->startTask($task, $context, $failure);
             } catch (Throwable $error) {
                 $failure = $this->firstFailure($failure, $error);
             }
@@ -277,14 +294,13 @@ final class Scheduler
      * ignored it or not; the other tasks, running or due later, are not affected.
      *
      * @param float $sleepSeconds The fallback sleep when no task has a pending run.
-     * @param bool $concurrent Fork a child process per due task (see tick()). Falls back to
-     * sequential execution when ext-pcntl is not available.
+     * @param bool $concurrent Start a worker process per due task (see tick()). Falls back to
+     * sequential execution without a worker launcher, or for a schedule without a ledger.
      * @param int|null $maxProcesses The most task processes to have running at once (see
      * tick()), null for no limit.
      */
     public function run(float $sleepSeconds = 1.0, bool $concurrent = true, ?int $maxProcesses = null): void
     {
-        $concurrent = $concurrent && self::supportsForking();
         $this->looping = true;
         $failure = null;
 
@@ -336,11 +352,11 @@ final class Scheduler
     }
 
     /**
-     * Collects the outcome of every finished child process, dispatching its post-run or
-     * failure event. Safe to call from a SIGCHLD handler; does nothing without ext-pcntl.
+     * Collects the outcome of every finished worker, dispatching its post-run or failure event.
+     * Safe to call from a SIGCHLD handler.
      *
      * Outside of run(), a failure that no listener ignored is thrown once the whole batch is
-     * reaped, so one broken task neither kills its siblings nor goes silently unnoticed.
+     * collected, so one broken task neither kills its siblings nor goes silently unnoticed.
      * Inside of run() nothing is thrown for it; it is logged as an error instead, the way an
      * ignored failure is everywhere. A listener may still throw, though, and called from a
      * signal handler that lands wherever the main loop happens to be, so the handler should
@@ -348,29 +364,34 @@ final class Scheduler
      */
     public function reapChildren(): void
     {
-        if ([] === $this->children || $this->terminating || !self::supportsForking()) {
+        $this->abandoned = array_values(array_filter(
+            $this->abandoned,
+            static fn(WorkerHandle $handle): bool => null === $handle->poll(),
+        ));
+
+        if ([] === $this->children || $this->terminating) {
             return;
         }
 
         $failure = null;
 
-        // Only the processes we started: pcntl_wait() would also consume the exit status of a
-        // child the host application forked, leaving its owner unable to collect it.
         foreach (array_keys($this->children) as $pid) {
             // A SIGCHLD handler may have re-entered this method and taken the entry already.
             if (!array_key_exists($pid, $this->children)) {
                 continue;
             }
 
-            if ($pid !== pcntl_waitpid($pid, $status, WNOHANG)) {
+            [$task, $context, $handle, $execution] = $this->children[$pid];
+            $observation = $handle->poll();
+
+            if (null === $observation || !array_key_exists($pid, $this->children)) {
                 continue;
             }
 
-            [$task, $context] = $this->children[$pid];
             unset($this->children[$pid]);
 
             try {
-                $this->handleChildOutcome($task, $context, $status, $pid);
+                $this->handleWorkerExit($task, $context, $execution, $observation, $pid);
             } catch (Throwable $error) {
                 $failure = $this->firstFailure($failure, $error);
             }
@@ -379,6 +400,36 @@ final class Scheduler
         if (null !== $failure) {
             throw $failure;
         }
+    }
+
+    /**
+     * Runs the execution an envelope names, in this process, as a worker of these schedules.
+     *
+     * For an application whose worker entrypoint builds a scheduler anyway, such as a console
+     * command. One that wants nothing built before the ledger has agreed uses {@see Worker}
+     * directly, with factories for the schedule and the handler.
+     *
+     * @return int One of the {@see Worker} `EXIT_*` codes.
+     */
+    public function work(WorkerEnvelope $envelope): int
+    {
+        $generator = $this->generators[$envelope->identity->source] ?? null;
+        $ledger = $generator?->getSchedule()->getLedger();
+
+        if (null === $generator || null === $ledger) {
+            $this->logger->warning(
+                'Worker for task {task} of schedule {schedule} refused: no schedule of that name keeps a ledger here.',
+                ['task' => $envelope->identity->taskId, 'schedule' => $envelope->identity->source],
+            );
+
+            return Worker::EXIT_CONFIGURATION_CHANGED;
+        }
+
+        return (new Worker($ledger, $this->clock, $this->logger))->run(
+            $envelope,
+            static fn(): Schedule => $generator->getSchedule(),
+            fn(): TaskHandlerInterface => $this->handler,
+        );
     }
 
     public function hasRunningChildren(): bool
@@ -395,11 +446,6 @@ final class Scheduler
             static fn(TaskGenerator $generator): Schedule => $generator->getSchedule(),
             $this->generators,
         );
-    }
-
-    private static function supportsForking(): bool
-    {
-        return extension_loaded('pcntl') && function_exists('pcntl_fork');
     }
 
     /**
@@ -538,7 +584,7 @@ final class Scheduler
         );
     }
 
-    /** Hands the claim of a forked run over to the child process that is executing it. */
+    /** Hands the claim of a run over to the worker process that is executing it. */
     private function assignChildOwner(TaskContext $context, int $pid): void
     {
         $this->record(
@@ -649,12 +695,44 @@ final class Scheduler
     }
 
     /**
-     * Starts the task in a child process. The pre-run event and the before listeners run in
-     * the parent, so cancellation never pays for a fork; the post-run and failure events are
-     * dispatched back in the parent when the child is reaped.
+     * Starts a claimed run in a worker of its own, or runs it here where it cannot have one.
+     *
+     * The pre-run event and the before listeners run in the planner, so cancellation never
+     * pays for a process; the post-run and failure events are dispatched back in the planner
+     * when the worker is collected.
      */
-    private function forkTask(RecurringTask $task, TaskContext $context, ?Throwable &$failure): void
+    private function startTask(RecurringTask $task, TaskContext $context, ?Throwable &$failure): void
     {
+        $generator = $this->generators[$context->scheduleName];
+        $ledger = $generator->getSchedule()->getLedger();
+        $execution = $generator->execution($context);
+
+        // A worker runs only what the ledger says it holds, so a schedule without one has no
+        // worker to give its runs to.
+        if (null === $ledger || null === $execution) {
+            $this->warnOnce(
+                'ledger:' . $context->scheduleName,
+                sprintf(
+                    'Running the tasks of schedule "%s" one after another: a worker process needs a ledger to'
+                    . ' check its run against, and the schedule has none.',
+                    $context->scheduleName,
+                ),
+            );
+
+            try {
+                $status = $this->runTask($task, $context);
+            } catch (Throwable $error) {
+                $status = TaskStatus::Failed;
+                $failure = $this->firstFailure($failure, $error);
+            }
+
+            $this->resolve($context, $status);
+
+            return;
+        }
+
+        $identity = $execution->identity;
+
         // One process per task at a time: a task that takes longer than its own interval
         // would otherwise pile up a process per due time and never catch up.
         if ($this->hasRunningChild($context)) {
@@ -663,57 +741,82 @@ final class Scheduler
                 ['id' => $context->taskId, 'schedule' => $context->scheduleName],
             );
 
+            $this->decline($ledger, $execution, ExecutionOutcome::Skipped);
             $this->resolve($context, TaskStatus::Skipped);
 
             return;
         }
 
         if (!$this->beforeRun($task, $context)) {
+            $this->decline($ledger, $execution, ExecutionOutcome::Cancelled);
             $this->resolve($context, TaskStatus::Cancelled);
 
             return;
         }
 
-        // SIGCHLD must not arrive between the fork and the line recording the pid: the
-        // handler would reap a child it does not know about yet and drop its outcome, and
-        // the entry written afterwards would then be waited on forever.
-        $blocked = self::blockChildSignal();
+        $claim = $ledger->claim($identity, $execution->authority, $this->clock->now());
 
-        $pid = pcntl_fork();
+        if (!$claim->isAccepted()) {
+            // Another planner holds it, or holds a later attempt at it: it is that one's to run.
+            $this->logger->warning(
+                'Task {id} of schedule {schedule} is not started here: the ledger refused the claim ({status}).',
+                ['id' => $context->taskId, 'schedule' => $context->scheduleName, 'status' => $claim->status->name],
+            );
 
-        if (0 === $pid) {
-            $this->runChild($task, $context);
-        }
-
-        if (-1 === $pid) {
-            self::unblockChildSignal($blocked);
-
-            // Forking is refused (e.g. resource limits): run inline rather than drop the run.
-            try {
-                $status = $this->executeTask($task, $context);
-            } catch (Throwable $error) {
-                $status = TaskStatus::Failed;
-                $failure = $this->firstFailure($failure, $error);
-            }
-
-            try {
-                $this->resolve($context, $status);
-            } catch (Throwable $error) {
-                $failure = $this->firstFailure($failure, $error);
-            }
+            $this->resolve($context, TaskStatus::Skipped);
 
             return;
         }
 
-        $this->children[$pid] = [$task, $context];
+        try {
+            $handle = ($this->workers ?? throw new WorkerLaunchException('No worker launcher is configured.'))->launch();
+        } catch (WorkerLaunchException $error) {
+            // Nothing started, and that is proven: the next attempt repeats nothing.
+            $ledger->recordLaunch($identity, $execution->authority, LaunchFact::ProvenNotStarted, null, $this->clock->now());
+            $this->resolve($context, TaskStatus::Failed);
+            $this->reportFailure($task, $context, $error);
+
+            return;
+        }
 
         try {
-            $this->assignChildOwner($context, $pid);
+            $launch = $ledger->recordLaunch(
+                $identity,
+                $execution->authority,
+                LaunchFact::Started,
+                $handle->description,
+                $this->clock->now(),
+            );
         } catch (Throwable $error) {
+            $launch = null;
             $failure = $this->firstFailure($failure, $error);
         }
 
-        self::unblockChildSignal($blocked);
+        if (null === $launch || !$launch->isAccepted() || null === $launch->record) {
+            // Not recorded, so the worker would find nothing to agree with: let it go before it
+            // builds anything, and leave the run claimed for whoever reaches it next.
+            $handle->abandon();
+            $this->abandoned[] = $handle;
+
+            $this->logger->error(
+                'The worker of task {id} of schedule {schedule} was let go: its launch could not be recorded.',
+                ['id' => $context->taskId, 'schedule' => $context->scheduleName],
+            );
+
+            return;
+        }
+
+        $this->children[$handle->pid] = [$task, $context, $handle, $launch->record];
+
+        // A worker that is gone before it read its envelope is collected like any other: the
+        // ledger has its launch, and it ends without an outcome.
+        $handle->send(WorkerEnvelope::forRecord($launch->record));
+
+        try {
+            $this->assignChildOwner($context, $handle->pid);
+        } catch (Throwable $error) {
+            $failure = $this->firstFailure($failure, $error);
+        }
     }
 
     /**
@@ -762,95 +865,50 @@ final class Scheduler
     }
 
     /**
-     * The child's whole lifespan: run the task and report through the exit code. The full
-     * error cannot cross to the parent, so it is logged here, next to where it happened.
+     * Records that a run was not started here, where the record is one this planner just
+     * admitted and nothing has claimed yet.
      *
-     * Note the child shares the parent's open sockets and connections; handlers meant for the
-     * daemon should acquire their own instead of reusing ones opened before the fork.
+     * A record already claimed or launched is another attempt's, possibly a worker of this
+     * very planner still making the run: an outcome written over it would stand, and the
+     * worker's own would be refused.
      */
-    private function runChild(RecurringTask $task, TaskContext $context): never
-    {
-        // The fork copied the parent's bookkeeping along with its signal handlers. Left as
-        // they are, the inherited SIGCHLD handler would reap the subprocesses the task itself
-        // starts, and the inherited SIGTERM handler would swallow the stop request a shutdown
-        // sends, leaving SIGKILL as the only way to end this process.
-        $this->children = [];
-        $this->terminating = false;
-        self::restoreDefaultSignalHandlers();
-
-        // Whatever the parent had buffered before the fork belongs to the parent, which
-        // writes it out itself; releasing the buffers here also keeps the task's own output
-        // from piling up in a buffer nothing will ever flush.
-        while (ob_get_level() > 0) {
-            ob_end_clean();
-        }
-
-        // Only once the parent's buffers are gone, so that a warning about the renaming
-        // reaches the error log instead of a buffer nothing will flush.
-        self::nameChildProcess($context);
-
-        try {
-            $this->handler->handle($task->getTask(), $context);
-        } catch (Throwable $error) {
-            $this->logger->error(
-                'Task {id} of schedule {schedule} failed: {error}',
-                ['id' => $context->taskId, 'schedule' => $context->scheduleName, 'error' => $error->getMessage()],
-            );
-
-            self::exitChild(1);
-        }
-
-        self::exitChild(0);
-    }
-
-    /**
-     * Names the process after the task it runs, so that `ps` and `/proc` tell the task
-     * processes apart instead of showing a copy of the daemon's own command line for each
-     * of them, and so that one left behind by a daemon that died can still be recognized.
-     *
-     * Does nothing on macOS, where the call warns instead of renaming anything.
-     */
-    private static function nameChildProcess(TaskContext $context): void
-    {
-        // Registered by the CLI SAPI alone, and a common entry of disable_functions; the
-        // daemon itself runs anywhere pcntl does.
-        if ('Darwin' === PHP_OS_FAMILY || !function_exists('cli_set_process_title')) {
+    private function decline(
+        LedgerCommandInterface $ledger,
+        ExecutionRecord $execution,
+        ExecutionOutcome $outcome,
+    ): void {
+        if (ExecutionPhase::Admitted !== $execution->phase) {
             return;
         }
 
-        cli_set_process_title(sprintf('task %s of schedule %s', $context->taskId, $context->scheduleName));
+        $ledger->recordOutcome($execution->identity, $execution->authority, $outcome, $this->clock->now());
     }
 
     /**
-     * Ends the child without PHP's shutdown sequence, which would otherwise run over
-     * everything the fork copied: the destructor of a connection the parent is still using
-     * would say goodbye on its behalf, and shutdown functions registered before the fork
-     * would run a second time. Handing the process image to a shell that does nothing but
-     * exit skips all of it and still reports the outcome through the exit status.
+     * Turns what a worker left behind into the same events an inline run would have produced.
      *
-     * Falls back to a plain exit where that is not possible; the stream writes made up to
-     * here are not buffered by PHP, so neither path loses them.
+     * The outcome is the one the worker recorded in the ledger. Its exit status is evidence
+     * that it stopped and of nothing else, so a worker that ended without recording an outcome
+     * is a failure here whatever it exited with, and its record stays without one.
      */
-    private static function exitChild(int $code): never
-    {
-        flush();
-
-        if (function_exists('pcntl_exec') && is_executable(self::EXIT_SHELL)) {
-            pcntl_exec(self::EXIT_SHELL, ['-c', 'exit ' . $code]);
-        }
-
-        exit($code);
-    }
-
-    /**
-     * Turns a child's exit status into the same events an inline run would have produced.
-     */
-    private function handleChildOutcome(RecurringTask $task, TaskContext $context, int $status, int $pid): void
-    {
+    private function handleWorkerExit(
+        RecurringTask $task,
+        TaskContext $context,
+        ExecutionRecord $execution,
+        ProcessObservation $observation,
+        int $pid,
+    ): void {
         $schedule = $this->generators[$context->scheduleName]->getSchedule();
         $failure = null;
 
-        if (pcntl_wifexited($status) && 0 === pcntl_wexitstatus($status)) {
+        try {
+            $outcome = $this->releaseWorker($schedule, $execution, $observation);
+        } catch (Throwable $error) {
+            $outcome = null;
+            $failure = $error;
+        }
+
+        if (ExecutionOutcome::Done === $outcome) {
             try {
                 $this->resolve($context, TaskStatus::Done, $pid);
             } catch (Throwable $error) {
@@ -877,14 +935,57 @@ final class Scheduler
         try {
             $this->resolve($context, TaskStatus::Failed, $pid);
         } catch (Throwable $error) {
-            $failure = $error;
+            $failure = $this->firstFailure($failure, $error);
         }
 
-        $error = new RuntimeException(
-            pcntl_wifexited($status)
-                ? sprintf('The task process exited with code %d.', pcntl_wexitstatus($status))
-                : sprintf('The task process was terminated by signal %d.', pcntl_wtermsig($status)),
-        );
+        $this->reportFailure($task, $context, new RuntimeException(self::describeExit($outcome, $observation)), $failure);
+    }
+
+    /**
+     * Gives up the worker's process in the ledger and reads back what the work came to.
+     */
+    private function releaseWorker(Schedule $schedule, ExecutionRecord $execution, ProcessObservation $observation): ?ExecutionOutcome
+    {
+        $ledger = $schedule->getLedger();
+
+        if (null === $ledger) {
+            return null;
+        }
+
+        $ledger->releaseProcess($execution->identity, $execution->authority, $observation, $this->clock->now());
+
+        return $ledger->find($execution->identity)?->outcome;
+    }
+
+    private static function describeExit(?ExecutionOutcome $outcome, ProcessObservation $observation): string
+    {
+        $how = match (true) {
+            null !== $observation->signal => sprintf('was terminated by signal %d', $observation->signal),
+            null !== $observation->exitCode => sprintf('exited with code %d', $observation->exitCode),
+            default => 'ended',
+        };
+
+        if (null !== $outcome) {
+            return sprintf('The task finished as "%s" in its worker process, which %s.', $outcome->value, $how);
+        }
+
+        $why = match ($observation->exitCode) {
+            Worker::EXIT_INVALID_ENVELOPE => ' It could not read its envelope.',
+            Worker::EXIT_REJECTED => ' The ledger did not hold its run as launched in that process.',
+            Worker::EXIT_CONFIGURATION_CHANGED => ' The configuration it loaded is not the revision its run was admitted under.',
+            default => '',
+        };
+
+        return sprintf('The worker process %s without recording an outcome.%s', $how, $why);
+    }
+
+    /**
+     * Tells the failure event and listeners about a run that failed, and throws it unless one
+     * of them ignored it or the loop is running.
+     */
+    private function reportFailure(RecurringTask $task, TaskContext $context, Throwable $error, ?Throwable $failure = null): void
+    {
+        $schedule = $this->generators[$context->scheduleName]->getSchedule();
 
         $failureEvent = new FailureEvent($context, $task, $error);
         $this->dispatcher?->dispatch($failureEvent);
@@ -910,6 +1011,17 @@ final class Scheduler
         }
     }
 
+    /** Logs a warning the first time it applies, and not again for the life of this object. */
+    private function warnOnce(string $key, string $message): void
+    {
+        if (isset($this->warned[$key])) {
+            return;
+        }
+
+        $this->warned[$key] = true;
+        $this->logger->warning($message);
+    }
+
     /**
      * On the way out, asks the still-running children to stop and waits for them briefly, so
      * a reload or deploy does not strand task processes. Their outcomes are not turned into
@@ -917,7 +1029,7 @@ final class Scheduler
      */
     private function terminateChildren(): void
     {
-        if ([] === $this->children || !self::supportsForking()) {
+        if ([] === $this->children && [] === $this->abandoned) {
             $this->looping = false;
 
             return;
@@ -937,35 +1049,43 @@ final class Scheduler
     }
 
     /**
-     * Records what became of a child collected during shutdown, and forgets it.
+     * Records what became of a worker collected during shutdown, and forgets it.
      *
-     * A claim outlives the process that holds it, so a child left claimed here is handed out
+     * A claim outlives the process that holds it, so a run left claimed here is handed out
      * again by the next scheduler and its task runs a second time — including one that had
      * finished its work and was only signalled on the way out. No event is dispatched: a
-     * shutdown is not a task failure, which is what the caller's documentation says. A status
-     * that could not be collected leaves the run claimed, because nothing was learned about it.
+     * shutdown is not a task failure, which is what the caller's documentation says. A worker
+     * that could not be collected leaves the run claimed and its process held in the ledger,
+     * because nothing was learned about it.
      *
-     * A failure to record is handed back rather than thrown: every other child still has to be
+     * A failure to record is handed back rather than thrown: every other worker still has to be
      * stopped and collected, and one that cannot be written about would otherwise leave the
-     * ones behind it running with nobody to reap them. The run it belongs to stays claimed
+     * ones behind it running with nobody to collect them. The run it belongs to stays claimed
      * until its reclaim window runs out, which is what an unrecorded outcome always means.
      *
-     * @param Throwable|null $failure The failure of an earlier child, if any.
+     * @param Throwable|null $failure The failure of an earlier worker, if any.
      *
      * @return Throwable|null The one to report once the shutdown is through.
      */
-    private function resolveStoppedChild(int $pid, TaskContext $context, ?int $status, ?Throwable $failure): ?Throwable
-    {
-        if (null === $status) {
+    private function resolveStoppedChild(
+        int $pid,
+        TaskContext $context,
+        ExecutionRecord $execution,
+        ?ProcessObservation $observation,
+        ?Throwable $failure,
+    ): ?Throwable {
+        if (null === $observation) {
             return $failure;
         }
 
         try {
-            $this->resolve(
-                $context,
-                pcntl_wifexited($status) && 0 === pcntl_wexitstatus($status) ? TaskStatus::Done : TaskStatus::Failed,
-                $pid,
+            $outcome = $this->releaseWorker(
+                $this->generators[$context->scheduleName]->getSchedule(),
+                $execution,
+                $observation,
             );
+
+            $this->resolve($context, ExecutionOutcome::Done === $outcome ? TaskStatus::Done : TaskStatus::Failed, $pid);
         } catch (Throwable $error) {
             return $this->firstFailure($failure, $error);
         }
@@ -978,60 +1098,42 @@ final class Scheduler
      */
     private function stopChildren(): void
     {
-        if (!function_exists('posix_kill')) {
-            // Without ext-posix there is no way to ask them to stop, and waiting for tasks of
-            // unknown length would hang the shutdown instead of ending it: let them finish on
-            // their own and be reaped by init.
-            $this->logger->warning(
-                'Leaving {count} task process(es) behind: ext-posix is required to stop them.',
-                ['count' => count($this->children)],
-            );
-            $this->children = [];
-
-            return;
-        }
-
-        foreach (array_keys($this->children) as $pid) {
-            posix_kill($pid, SIGTERM);
+        foreach ($this->children as [, , $handle]) {
+            $handle->terminate();
         }
 
         $deadline = hrtime(true) + self::TERMINATION_TIMEOUT_SECONDS * 1_000_000_000;
-        $pending = array_keys($this->children);
-        /** @var list<array{int, TaskContext, int|null}> $collected */
+        /** @var list<array{int, TaskContext, ExecutionRecord, ProcessObservation|null}> $collected */
         $collected = [];
 
         while (true) {
-            foreach ($pending as $index => $pid) {
-                // Anything but "still running" ends the wait for this one, a vanished child
-                // (-1) included - there is nothing left to collect from it.
-                $reaped = pcntl_waitpid($pid, $status, WNOHANG);
+            foreach ($this->children as $pid => [, $context, $handle, $execution]) {
+                $observation = $handle->poll();
 
-                if (0 !== $reaped) {
-                    $child = $this->children[$pid] ?? null;
-                    unset($this->children[$pid], $pending[$index]);
-
-                    if (null !== $child) {
-                        $collected[] = [$pid, $child[1], $pid === $reaped ? $status : null];
-                    }
+                if (null !== $observation) {
+                    unset($this->children[$pid]);
+                    $collected[] = [$pid, $context, $execution, $observation];
                 }
             }
 
-            if ([] === $pending) {
+            if ([] === $this->children) {
                 break;
             }
 
             if (hrtime(true) >= $deadline) {
-                foreach ($pending as $pid) {
-                    posix_kill($pid, SIGKILL);
-                    // Just killed, so this returns at once; a signal interrupting it (-1)
-                    // still ends the wait rather than looping on a process that is gone.
-                    $reaped = pcntl_waitpid($pid, $status);
-                    $child = $this->children[$pid] ?? null;
-                    unset($this->children[$pid]);
+                foreach ($this->children as [, , $handle]) {
+                    $handle->kill();
+                }
 
-                    if (null !== $child) {
-                        $collected[] = [$pid, $child[1], $pid === $reaped ? $status : null];
+                $killed = hrtime(true) + self::KILL_WAIT_SECONDS * 1_000_000_000;
+
+                foreach ($this->children as $pid => [, $context, $handle, $execution]) {
+                    while (null === ($observation = $handle->poll()) && hrtime(true) < $killed) {
+                        usleep(10_000);
                     }
+
+                    unset($this->children[$pid]);
+                    $collected[] = [$pid, $context, $execution, $observation];
                 }
 
                 break;
@@ -1040,62 +1142,22 @@ final class Scheduler
             usleep(10_000);
         }
 
-        // Every child is stopped and collected before any outcome is written, so a slow or
+        foreach ($this->abandoned as $handle) {
+            $handle->kill();
+        }
+
+        $this->abandoned = [];
+
+        // Every worker is stopped and collected before any outcome is written, so a slow or
         // contested schedule lock cannot eat into the SIGTERM grace window or delay SIGKILL.
         $failure = null;
 
-        foreach ($collected as [$pid, $context, $status]) {
-            $failure = $this->resolveStoppedChild($pid, $context, $status, $failure);
+        foreach ($collected as [$pid, $context, $execution, $observation]) {
+            $failure = $this->resolveStoppedChild($pid, $context, $execution, $observation, $failure);
         }
 
         if (null !== $failure) {
             throw $failure;
-        }
-    }
-
-    /**
-     * Keeps SIGCHLD from being delivered until the fork is recorded.
-     *
-     * @return bool Whether it has to be unblocked again, i.e. it was not blocked already.
-     */
-    private static function blockChildSignal(): bool
-    {
-        if (!function_exists('pcntl_sigprocmask')) {
-            return false;
-        }
-
-        $previous = [];
-
-        if (!pcntl_sigprocmask(SIG_BLOCK, [SIGCHLD], $previous)) {
-            return false;
-        }
-
-        return !in_array(SIGCHLD, $previous, true);
-    }
-
-    private static function unblockChildSignal(bool $blocked): void
-    {
-        if ($blocked) {
-            pcntl_sigprocmask(SIG_UNBLOCK, [SIGCHLD]);
-        }
-    }
-
-    /**
-     * Hands a freshly forked child the signal dispositions of a plain process, so the
-     * handlers the daemon installed for itself do not act on its behalf.
-     */
-    private static function restoreDefaultSignalHandlers(): void
-    {
-        if (!function_exists('pcntl_signal')) {
-            return;
-        }
-
-        foreach ([SIGCHLD, SIGTERM, SIGINT] as $signal) {
-            pcntl_signal($signal, SIG_DFL);
-        }
-
-        if (function_exists('pcntl_sigprocmask')) {
-            pcntl_sigprocmask(SIG_UNBLOCK, [SIGCHLD]);
         }
     }
 }
