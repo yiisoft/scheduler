@@ -34,6 +34,9 @@ final class WorkerHandle
     /**
      * @param resource $process
      * @param resource|null $input
+     * @param array{running: bool, signaled: bool, termsig: int, exitcode: int}|null $exited What
+     * `proc_get_status()` said of a process already gone when it was first asked, which is the
+     * only time it says.
      */
     public function __construct(
         private $process,
@@ -42,7 +45,13 @@ final class WorkerHandle
         public readonly LaunchDescription $description,
         /** When the process was started, by the monotonic clock: not when its task began. */
         public readonly int|float $launchedAt = 0,
-    ) {}
+        ?array $exited = null,
+    ) {
+        if (null !== $exited) {
+            $this->observation = self::observe($exited);
+            $this->close();
+        }
+    }
 
     public function __destruct()
     {
@@ -113,12 +122,7 @@ final class WorkerHandle
             return null;
         }
 
-        $this->observation = match (true) {
-            $status['signaled'] => new ProcessObservation(signal: $status['termsig']),
-            $status['exitcode'] >= 0 => new ProcessObservation(exitCode: $status['exitcode']),
-            default => new ProcessObservation(),
-        };
-
+        $this->observation = self::observe($status);
         $this->close();
 
         return $this->observation;
@@ -149,6 +153,18 @@ final class WorkerHandle
     public function age(): float
     {
         return (hrtime(true) - $this->launchedAt) / 1e9;
+    }
+
+    /**
+     * @param array{running: bool, signaled: bool, termsig: int, exitcode: int} $status
+     */
+    private static function observe(array $status): ProcessObservation
+    {
+        return match (true) {
+            $status['signaled'] => new ProcessObservation(signal: $status['termsig']),
+            $status['exitcode'] >= 0 => new ProcessObservation(exitCode: $status['exitcode']),
+            default => new ProcessObservation(),
+        };
     }
 
     private function closeInput(): void

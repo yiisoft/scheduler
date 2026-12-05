@@ -276,6 +276,10 @@ worker then checks, in this order, before it runs anything:
 3. the schedule it loads reads the same as the one the run was admitted under. A worker that
    loaded a changed configuration does not run the task under it.
 
+The process the daemon starts has to be the worker itself. A wrapper that forks PHP rather than
+`exec`s it, such as a shell script without `exec`, `sudo` or `timeout`, runs the
+worker in another process, and every run is refused at step 2.
+
 A worker refused at any step exits without running the task, with one of the `Worker::EXIT_*`
 codes, and the daemon reports it as a failure. The outcome the worker records in the ledger is
 what the daemon reports once the worker is gone. The exit status is only evidence that the

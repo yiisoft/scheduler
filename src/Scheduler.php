@@ -18,6 +18,7 @@ use Yiisoft\Scheduler\Exception\LogicException;
 use Yiisoft\Scheduler\Exception\RuntimeException;
 use Yiisoft\Scheduler\Generator\TaskGenerator;
 use Yiisoft\Scheduler\Handler\TaskHandlerInterface;
+use Yiisoft\Scheduler\Exception\InvalidWorkerEnvelopeException;
 use Yiisoft\Scheduler\Exception\WorkerLaunchException;
 use Yiisoft\Scheduler\Ledger\ExecutionOutcome;
 use Yiisoft\Scheduler\Ledger\ExecutionPhase;
@@ -747,13 +748,20 @@ final class Scheduler
             return;
         }
 
-        if (!$this->beforeRun($task, $context)) {
+        try {
+            // Checked before anything is claimed or started: an identity the envelope cannot
+            // carry would be refused by every worker, every time.
+            WorkerEnvelope::forRecord($execution);
+        } catch (InvalidWorkerEnvelopeException $error) {
             $this->decline($ledger, $execution, ExecutionOutcome::Cancelled);
-            $this->resolve($context, TaskStatus::Cancelled);
+            $this->resolve($context, TaskStatus::Failed);
+            $this->reportFailure($task, $context, $error);
 
             return;
         }
 
+        // Claimed before the listeners run, so that a run another planner holds never reaches
+        // a before listener whose after or failure counterpart would then never be called.
         $claim = $ledger->claim($identity, $execution->authority, $this->clock->now());
 
         if (!$claim->isAccepted()) {
@@ -768,11 +776,25 @@ final class Scheduler
             return;
         }
 
+        if (!$this->beforeRun($task, $context)) {
+            $ledger->recordOutcome($identity, $execution->authority, ExecutionOutcome::Cancelled, $this->clock->now());
+            $this->resolve($context, TaskStatus::Cancelled);
+
+            return;
+        }
+
         try {
             $handle = ($this->workers ?? throw new WorkerLaunchException('No worker launcher is configured.'))->launch();
         } catch (WorkerLaunchException $error) {
-            // Nothing started, and that is proven: the next attempt repeats nothing.
-            $ledger->recordLaunch($identity, $execution->authority, LaunchFact::ProvenNotStarted, null, $this->clock->now());
+            // The checkpoint is resolved whatever the ledger says, so the run is not left
+            // claimed by a planner that is very much alive and will never come back to it.
+            try {
+                // Nothing started, and that is proven: the next attempt repeats nothing.
+                $ledger->recordLaunch($identity, $execution->authority, LaunchFact::ProvenNotStarted, null, $this->clock->now());
+            } catch (Throwable $ledgerError) {
+                $failure = $this->firstFailure($failure, $ledgerError);
+            }
+
             $this->resolve($context, TaskStatus::Failed);
             $this->reportFailure($task, $context, $error);
 
@@ -794,7 +816,9 @@ final class Scheduler
 
         if (null === $launch || !$launch->isAccepted() || null === $launch->record) {
             // Not recorded, so the worker would find nothing to agree with: let it go before it
-            // builds anything, and leave the run claimed for whoever reaches it next.
+            // builds anything. The run is resolved as failed in the checkpoint rather than left
+            // claimed by this planner for the whole reclaim window; the ledger record, claimed
+            // and with no launch on it, is recovery's to decide.
             $handle->abandon();
             $this->abandoned[] = $handle;
 
@@ -802,6 +826,8 @@ final class Scheduler
                 'The worker of task {id} of schedule {schedule} was let go: its launch could not be recorded.',
                 ['id' => $context->taskId, 'schedule' => $context->scheduleName],
             );
+
+            $this->resolve($context, TaskStatus::Failed);
 
             return;
         }
@@ -971,7 +997,10 @@ final class Scheduler
 
         $why = match ($observation->exitCode) {
             Worker::EXIT_INVALID_ENVELOPE => ' It could not read its envelope.',
-            Worker::EXIT_REJECTED => ' The ledger did not hold its run as launched in that process.',
+            Worker::EXIT_REJECTED => ' The ledger did not hold its run as launched in that process. A worker command'
+                . ' that starts PHP through a wrapper that forks rather than execs, such as a shell script'
+                . ' without exec, runs the worker in a process other than the one launched, and is refused'
+                . ' for every run.',
             Worker::EXIT_CONFIGURATION_CHANGED => ' The configuration it loaded is not the revision its run was admitted under.',
             default => '',
         };
@@ -1144,6 +1173,14 @@ final class Scheduler
 
         foreach ($this->abandoned as $handle) {
             $handle->kill();
+        }
+
+        $killed = hrtime(true) + self::KILL_WAIT_SECONDS * 1_000_000_000;
+
+        foreach ($this->abandoned as $handle) {
+            while (null === $handle->poll() && hrtime(true) < $killed) {
+                usleep(10_000);
+            }
         }
 
         $this->abandoned = [];

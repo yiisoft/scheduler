@@ -44,6 +44,7 @@ use function mkdir;
 use function posix_kill;
 use function rmdir;
 use function sprintf;
+use function str_repeat;
 use function substr;
 use function sys_get_temp_dir;
 use function uniqid;
@@ -142,6 +143,93 @@ final class WorkerProcessTest extends TestCase
         // Collected, and given up with what was seen of it.
         $this->assertFalse($record->holdsProcess());
         $this->assertSame(0, $record->processObservation?->exitCode);
+    }
+
+    public function testWorkerSeesTheOccurrenceInTheTimezoneOfItsTrigger(): void
+    {
+        $clock = new TestClock();
+        $scheduler = $this->scheduler('zoned', $clock);
+
+        $scheduler->tick();
+        $clock->advance('+1 minute');
+        $scheduler->tick(true);
+        $this->drain($scheduler);
+
+        // 00:01 UTC, as the trigger reads it, and not as the timestamp it travelled as.
+        $this->assertSame('01:01 +01:00', $this->read('zoned'));
+    }
+
+    public function testRunClaimedByAnotherPlannerReachesNoListener(): void
+    {
+        $clock = new TestClock();
+        $logger = $this->logger();
+        $scheduler = $this->scheduler('state', $clock, logger: $logger);
+        $before = 0;
+
+        foreach ($scheduler->getSchedules() as $schedule) {
+            $schedule->before(static function () use (&$before): void {
+                ++$before;
+            });
+        }
+
+        $scheduler->tick();
+        $clock->advance('+1 minute');
+
+        // Another planner reached the same occurrence first.
+        $schedule = $scheduler->getSchedules()['default'];
+        $identity = new ExecutionIdentity('default', 'state', $clock->now());
+        $record = $this->ledger()->admit($identity, $schedule->revision(), $clock->now(), $clock->now()->modify('+1 hour'));
+        $this->ledger()->claim($identity, $record->authority, $clock->now());
+
+        $scheduler->tick(true);
+
+        $this->assertFalse($scheduler->hasRunningChildren());
+        $this->assertSame(0, $before);
+        $this->assertCount(1, $logger->warnings);
+        $this->assertStringContainsString('the ledger refused the claim', $logger->warnings[0]);
+    }
+
+    public function testMissingWorkerProgramIsALaunchThatNeverBegan(): void
+    {
+        $clock = new TestClock();
+        $dispatcher = $this->dispatcher(ignore: true);
+        $scheduler = $this->scheduler(
+            'state',
+            $clock,
+            $dispatcher,
+            launcher: new WorkerLauncher(["$this->dir/no-such-program"]),
+        );
+
+        $scheduler->tick();
+        $clock->advance('+1 minute');
+        $scheduler->tick(true);
+
+        $this->assertFalse($scheduler->hasRunningChildren());
+        $this->assertCount(1, $dispatcher->failures);
+        $this->assertStringContainsString('is not an executable file', $dispatcher->failures[0]);
+        $this->assertSame(
+            LaunchFact::ProvenNotStarted,
+            $this->ledger()->find(new ExecutionIdentity('default', 'state', $clock->now()))?->launch,
+        );
+    }
+
+    public function testTaskIdTooLongForAnEnvelopeIsRefusedBeforeAnythingStarts(): void
+    {
+        $clock = new TestClock();
+        $dispatcher = $this->dispatcher(ignore: true);
+        $schedule = (new Schedule())
+            ->ledger($this->ledger())
+            ->stateful(new InMemoryCache())
+            ->task(RecurringTask::cron('* * * * *', static fn() => null)->withId(str_repeat('x', 300)));
+        $scheduler = new Scheduler([$schedule], new CallableTaskHandler(), $clock, $dispatcher, null, $this->launcher('state'));
+
+        $scheduler->tick();
+        $clock->advance('+1 minute');
+        $scheduler->tick(true);
+
+        $this->assertFalse($scheduler->hasRunningChildren());
+        $this->assertCount(1, $dispatcher->failures);
+        $this->assertStringContainsString('task of a worker envelope', $dispatcher->failures[0]);
     }
 
     public function testWorkerIsNamedAfterTheRunItHolds(): void

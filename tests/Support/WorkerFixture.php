@@ -74,6 +74,11 @@ final class WorkerFixture
                     $log('context', $context->taskId . ' ' . $context->triggeredAt->format('H:i:s'));
                 })->withId('state'),
             ),
+            'zoned' => (new Schedule())->task(
+                RecurringTask::cron('* * * * *', static function (TaskContext $context) use ($log): void {
+                    $log('zoned', $context->triggeredAt->format('H:i P'));
+                }, 'Europe/Skopje')->withId('zoned'),
+            ),
             'title' => (new Schedule())->task(
                 RecurringTask::cron('* * * * *', static function () use ($log): void {
                     $log('title', (string) cli_get_process_title());

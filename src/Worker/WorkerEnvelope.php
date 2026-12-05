@@ -62,10 +62,19 @@ final class WorkerEnvelope
         public readonly ExecutionAuthority $authority,
     ) {}
 
-    /** The envelope for the attempt a record holds. */
+    /**
+     * The envelope for the attempt a record holds.
+     *
+     * Read back before it is handed out, so that a source or task id a worker would refuse,
+     * one longer than a field may be, is refused here, once, rather than by every worker.
+     *
+     * @throws InvalidWorkerEnvelopeException
+     */
     public static function forRecord(ExecutionRecord $record): self
     {
-        return new self($record->identity, $record->sourceRevision, $record->attempt, $record->authority);
+        return self::decode(
+            (new self($record->identity, $record->sourceRevision, $record->attempt, $record->authority))->encode(),
+        );
     }
 
     public function encode(): string

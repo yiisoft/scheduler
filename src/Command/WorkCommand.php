@@ -34,11 +34,6 @@ use const SIGTERM;
 final class WorkCommand extends Command implements SignalableCommandInterface
 {
     /**
-     * An error caught in the signal handler, rethrown once the loop has finished.
-     */
-    private ?Throwable $failure = null;
-
-    /**
      * What the terminal is told the daemon is doing. Built once the output is known, and
      * kept because the signal handler refreshes it between ticks. Null until the command
      * runs, because a signal can reach the handler of a command that never started.
@@ -97,21 +92,9 @@ final class WorkCommand extends Command implements SignalableCommandInterface
     public function handleSignal(int $signal, int|false $previousExitCode = 0): int|false
     {
         if (SIGCHLD === $signal) {
-            // A task process finished; collect its outcome without leaving the loop. A failing
-            // task is not thrown while the loop runs, but a listener told about it may throw.
-            // The handler runs at an arbitrary point of that loop, so nothing must be thrown
-            // from here: it would abort a shutdown halfway through, stranding the remaining
-            // children. Remember the error and let the loop end on its own terms.
-            try {
-                $this->scheduler->reapChildren();
-            } catch (Throwable $error) {
-                $this->failure ??= $error;
-                $this->scheduler->stop();
-            }
-
-            // A task that failed does not end the daemon, and must not report it as stopped.
-            $this->refresh($this->doing());
-
+            // A worker finished. It is collected by the loop, which the signal has just woken,
+            // and not from here: collecting writes to the ledger, and a handler runs wherever
+            // the loop happens to be, a transaction of that same ledger included.
             return false;
         }
 
@@ -178,12 +161,6 @@ final class WorkCommand extends Command implements SignalableCommandInterface
             $status->error($error->getMessage());
 
             throw $error;
-        }
-
-        if (null !== $this->failure) {
-            $status->error($this->failure->getMessage());
-
-            throw $this->failure;
         }
 
         $output->writeln('<info>Scheduler stopped.</info>');

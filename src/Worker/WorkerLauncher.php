@@ -8,7 +8,10 @@ use Yiisoft\Scheduler\Exception\LogicException;
 use Yiisoft\Scheduler\Exception\WorkerLaunchException;
 
 use function hrtime;
+use function is_executable;
 use function is_resource;
+use function sprintf;
+use function str_contains;
 use function proc_get_status;
 use function proc_open;
 use function stream_set_blocking;
@@ -62,6 +65,15 @@ final class WorkerLauncher
      */
     public function launch(): WorkerHandle
     {
+        $program = $this->command[0];
+
+        // PHP 8.1 to 8.3 start a program that is not there anyway and report its absence as
+        // an exit code of the child; told apart here, a missing program is the launch that
+        // provably never began, which is what it is.
+        if (str_contains($program, '/') && !is_executable($program)) {
+            throw new WorkerLaunchException(sprintf('The worker program "%s" is not an executable file.', $program));
+        }
+
         $pipes = [];
         $launchedAt = hrtime(true);
 
@@ -90,6 +102,9 @@ final class WorkerLauncher
             $status['pid'],
             ProcessDescriber::describe($status['pid']),
             $launchedAt,
+            // The exit code can be read only once, and a worker that is already gone has just
+            // had it read here.
+            $status['running'] ? null : $status,
         );
     }
 }
