@@ -363,7 +363,9 @@ final class WorkerProcessTest extends TestCase
             'state',
             $clock,
             $dispatcher,
-            launcher: new WorkerLauncher([PHP_BINARY, "$this->dir/no-such-entrypoint.php"]),
+            // A bootstrap that fails before the envelope is read, and quietly: whatever a
+            // worker writes goes to the planner's own error output.
+            launcher: new WorkerLauncher([PHP_BINARY, '-r', 'exit(255);']),
         );
 
         $scheduler->tick();
