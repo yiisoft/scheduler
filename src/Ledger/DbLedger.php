@@ -51,6 +51,8 @@ final class DbLedger implements LedgerCommandInterface, LedgerQueryInterface
      */
     private const DATE_FORMAT = 'Y-m-d H:i:s.u';
 
+    private bool $schemaLoaded = false;
+
     public function __construct(
         private readonly ConnectionInterface $db,
         private readonly string $table = '{{%scheduler_execution}}',
@@ -137,6 +139,8 @@ final class DbLedger implements LedgerCommandInterface, LedgerQueryInterface
         DateTimeImmutable $at,
         DateTimeImmutable $recoveryDeadline,
     ): ExecutionRecord {
+        $this->loadSchema();
+
         /** @var ExecutionRecord */
         return $this->db->transaction(function () use ($identity, $sourceRevision, $at, $recoveryDeadline) {
             // Insert, and on a row that is already there change nothing: the second admission of
@@ -412,6 +416,8 @@ final class DbLedger implements LedgerCommandInterface, LedgerQueryInterface
             $columns = null === $current ? [] : $columns($current);
         }
 
+        $this->loadSchema();
+
         /** @var TransitionResult */
         return $this->db->transaction(function () use ($identity, $authority, $refuseTerminal, $columns, $condition) {
             $changed = [] === $columns
@@ -482,6 +488,20 @@ final class DbLedger implements LedgerCommandInterface, LedgerQueryInterface
         }
 
         return $records;
+    }
+
+    /**
+     * Reads the schema outside the transaction. Read inside, it makes the transaction a reader
+     * first, and SQLite fails such a writer at once with "database is locked" instead of waiting.
+     */
+    private function loadSchema(): void
+    {
+        if ($this->schemaLoaded) {
+            return;
+        }
+
+        $this->db->getTableSchema($this->table);
+        $this->schemaLoaded = true;
     }
 
     /** @return array<string, mixed>|null */

@@ -167,7 +167,7 @@ final class Checkpoint
         $previous = $this->records[$taskId] ?? null;
         $claims = $previous[4] ?? [];
 
-        if ($claimed && null !== $owner) {
+        if ($claimed) {
             $claims[$runKey] = [$owner, $at];
             ksort($claims);
         } elseif (TaskStatus::Released === $status) {

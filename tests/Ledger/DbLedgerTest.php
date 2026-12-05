@@ -21,6 +21,9 @@ use function str_replace;
 use function sys_get_temp_dir;
 use function tempnam;
 use function unlink;
+use function dirname;
+
+use const PHP_BINARY;
 
 /**
  * The default adapter against the same contract, on the database it is the default for.
@@ -60,6 +63,40 @@ final class DbLedgerTest extends LedgerContractTestCase
         $this->assertTrue($found->holdsProcess());
         $this->assertSame(4242, $found->process?->pid);
         $this->assertCount(1, $reopened->unresolved($identity->source, 10));
+    }
+
+    /**
+     * Workers record their outcomes from processes of their own, often at the same moment. A
+     * busy database is to be waited for, not reported as locked.
+     */
+    public function testWritersInSeparateProcessesWaitForEachOther(): void
+    {
+        $this->ledger();
+        $file = (string) $this->file;
+        $processes = [];
+
+        foreach (range(1, 6) as $writer) {
+            $process = proc_open(
+                [
+                    PHP_BINARY,
+                    dirname(__DIR__) . '/Support/ledger-writer.php',
+                    dirname(__DIR__, 2) . '/vendor/autoload.php',
+                    $file,
+                    'writer-' . $writer,
+                ],
+                [1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+                $pipes,
+            );
+            $this->assertIsResource($process);
+            $processes[] = [$process, $pipes];
+        }
+
+        foreach ($processes as [$process, $pipes]) {
+            $output = stream_get_contents($pipes[1]) . stream_get_contents($pipes[2]);
+            $this->assertSame(0, proc_close($process), $output);
+        }
+
+        $this->assertCount(0, $this->open()->unresolved('writers', 200));
     }
 
     public function testTwoConnectionsAdmittingOneOccurrenceIsOneExecution(): void
