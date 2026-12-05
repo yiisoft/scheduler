@@ -20,17 +20,13 @@ use function sprintf;
 use const STDIN;
 
 /**
- * Runs one due task in this process, as the worker `schedule:work` started for it.
- *
- * Not meant to be run by hand: the run it is given on standard input has to be one the ledger
- * holds as launched in this very process, and nothing else is run. Configure it as the worker
- * command of the scheduler, with whatever PHP flags the application needs.
+ * The worker entrypoint `schedule:work` starts. Reads its envelope from standard input.
  */
 #[AsCommand('schedule:worker', 'Runs one due task as a worker of schedule:work. Not meant to be run by hand.')]
 final class WorkerCommand extends Command
 {
     /**
-     * @param resource|null $input Where the envelope is read from, standard input by default.
+     * @param resource|null $input Standard input by default.
      */
     public function __construct(
         private readonly Scheduler $scheduler,

@@ -29,27 +29,17 @@ use function sprintf;
 use const PHP_OS_FAMILY;
 
 /**
- * Runs one admitted execution in a fresh process, and only once the ledger agrees it should.
- *
- * Each check comes before anything it would be wrong to build: the envelope is read before the
- * application is, the ledger is asked before the schedule is loaded, and the schedule has to
- * read the same as the one the occurrence was admitted under before the task handler exists.
- * A worker that is refused at any of them ends without running a line of the task.
- *
- * The schedule and the handler are given as factories for that reason. The ledger is not: it
- * is the one service a worker needs before it knows whether it has anything to do.
+ * Runs one admitted execution in a fresh process, once the ledger agrees it should. The
+ * schedule and the handler are factories, so nothing is built for a worker that is refused.
  */
 final class Worker
 {
-    /** The task ran and succeeded. */
     public const EXIT_DONE = 0;
-    /** The task ran and failed. */
     public const EXIT_FAILED = 1;
-    /** The envelope could not be read: nothing of the application was built. */
     public const EXIT_INVALID_ENVELOPE = 64;
     /** The ledger does not hold this attempt as launched in this process. */
     public const EXIT_REJECTED = 77;
-    /** The configuration loaded is not the one the occurrence was admitted under. */
+    /** The schedule loaded is not the revision the occurrence was admitted under. */
     public const EXIT_CONFIGURATION_CHANGED = 78;
 
     private readonly LoggerInterface $logger;
@@ -95,8 +85,6 @@ final class Worker
         $task = $loaded?->getTask($identity->taskId);
 
         if (null === $loaded || null === $task || $loaded->revision() !== $envelope->sourceRevision) {
-            // Never run under the configuration loaded instead: the task of this id may well
-            // be a different task now, and the occurrence stays for recovery to decide on.
             $this->logger->warning(
                 'Worker for task {task} of schedule {schedule}, attempt {attempt}, refused: the configuration'
                 . ' loaded is not the revision the occurrence was admitted under.',
@@ -108,9 +96,7 @@ final class Worker
 
         self::name($envelope);
 
-        // The envelope carries the occurrence as a timestamp, which reads back in UTC. The
-        // trigger's own dates are in the timezone the planner saw this one in, so the task gets
-        // it in that one too, rather than the same instant written differently.
+        // The envelope's timestamp reads back in UTC; give the task the trigger's timezone.
         $next = $task->getTrigger()->getNextRunDate($identity->occurrence);
         $occurrence = $identity->occurrence->setTimezone(
             $next?->getTimezone() ?? new DateTimeZone(date_default_timezone_get()),
@@ -147,9 +133,7 @@ final class Worker
         return ExecutionOutcome::Done === $outcome ? self::EXIT_DONE : self::EXIT_FAILED;
     }
 
-    /**
-     * Why the ledger does not let this process run the execution, or null when it does.
-     */
+    /** Why the ledger does not let this process run the execution, or null when it does. */
     private function refusal(ExecutionRecord $record, WorkerEnvelope $envelope): ?string
     {
         if (!$record->authority->equals($envelope->authority) || $record->attempt !== $envelope->attempt) {
@@ -177,10 +161,7 @@ final class Worker
         return null;
     }
 
-    /**
-     * Names the process after what it runs, so that an operator can tell the workers apart.
-     * A name is not proof of anything: the ledger is what says which process holds what.
-     */
+    /** Names the process after its run, so `ps` tells workers apart. */
     private static function name(WorkerEnvelope $envelope): void
     {
         if ('Darwin' === PHP_OS_FAMILY || !function_exists('cli_set_process_title')) {

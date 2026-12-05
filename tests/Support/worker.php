@@ -3,11 +3,7 @@
 declare(strict_types=1);
 
 /**
- * A worker entrypoint as an application without a framework console would write one, started
- * by the tests through WorkerLauncher.
- *
- * The envelope is read before anything else is built, the ledger is the only service built
- * before the ledger has agreed, and the schedule and the handler are built after.
+ * A plain-PHP worker entrypoint for the tests.
  *
  * @var list<string> $argv The autoloader, the fixture scenario, then the test directory.
  */

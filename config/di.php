@@ -72,8 +72,6 @@ return [
             $schedule->stateful($cache);
         }
 
-        // Workers run only what the ledger says they hold, so the schedule keeps one wherever
-        // the application registered one that can be both written and read.
         if ($container->has(LedgerCommandInterface::class)) {
             /** @var mixed $ledger */
             $ledger = $container->get(LedgerCommandInterface::class);

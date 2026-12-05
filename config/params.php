@@ -18,9 +18,7 @@ return [
     ],
     'yiisoft/scheduler' => [
         'tasks' => [],
-        // The command schedule:work starts a worker with, e.g.
-        // ['/usr/bin/php', '/app/yii', 'schedule:worker']. Without one, and without a ledger
-        // registered in the container, due tasks run one after another in schedule:work itself.
+        // e.g. ['/usr/bin/php', '/app/yii', 'schedule:worker']; null runs tasks one after another.
         'workerCommand' => null,
     ],
 ];

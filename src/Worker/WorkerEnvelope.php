@@ -32,20 +32,11 @@ use const JSON_UNESCAPED_SLASHES;
 use const JSON_UNESCAPED_UNICODE;
 
 /**
- * What a planner hands a fresh worker process: which execution to run and under which authority.
- *
- * Scalars only and bounded in size, because a worker reads it before anything of the
- * application is built and has nothing to judge it by but its shape. It names the execution
- * and the attempt, nothing more: the task itself is rebuilt from the configuration the worker
- * loads, and only once the ledger has confirmed that this attempt is the one holding the
- * execution and that this process is the one launched for it.
- *
- * It is not a secret and not a proof. Anyone can write one; what makes a worker act on it is
- * the ledger agreeing with every field of it.
+ * Which execution a worker runs, and under which attempt. Scalars only and bounded in size,
+ * since it is read before the application is built. Not a proof: the ledger has to agree.
  */
 final class WorkerEnvelope
 {
-    /** Read from the worker's input at most, one byte past which an envelope is refused. */
     public const MAX_BYTES = 4096;
 
     private const VERSION = 1;
@@ -63,10 +54,8 @@ final class WorkerEnvelope
     ) {}
 
     /**
-     * The envelope for the attempt a record holds.
-     *
-     * Read back before it is handed out, so that a source or task id a worker would refuse,
-     * one longer than a field may be, is refused here, once, rather than by every worker.
+     * Decoded back before it is handed out, so that a field too long is refused here once
+     * rather than by every worker.
      *
      * @throws InvalidWorkerEnvelopeException
      */
@@ -94,8 +83,6 @@ final class WorkerEnvelope
     }
 
     /**
-     * Reads an envelope from a stream, at most {@see MAX_BYTES} of it.
-     *
      * @param resource|false $stream
      *
      * @throws InvalidWorkerEnvelopeException
@@ -186,8 +173,6 @@ final class WorkerEnvelope
 
         $identity = new ExecutionIdentity($source, $task, $at);
 
-        // The authority is derived from the identity and the attempt, so one that does not
-        // follow from the other two fields was not written by a planner for this execution.
         $expected = ExecutionAuthority::forAttempt($identity, $attempt);
 
         if ($expected->token !== $authority) {

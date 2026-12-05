@@ -491,14 +491,8 @@ final class DbLedger implements LedgerCommandInterface, LedgerQueryInterface
     }
 
     /**
-     * Reads the table's schema once, before the first transaction rather than inside it.
-     *
-     * Building a write reads the schema the first time it is needed. Read inside the
-     * transaction, that makes the transaction a reader before it is a writer, and SQLite does
-     * not wait for a reader that wants to write while another connection is writing: it fails
-     * it at once with "database is locked", since waiting could deadlock. Two workers recording
-     * their outcomes at the same moment are exactly that. Read here, every transaction starts
-     * with its write, and a busy database is waited for.
+     * Reads the schema outside the transaction. Read inside, it makes the transaction a reader
+     * first, and SQLite fails such a writer at once with "database is locked" instead of waiting.
      */
     private function loadSchema(): void
     {

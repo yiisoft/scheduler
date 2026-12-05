@@ -92,9 +92,8 @@ final class WorkCommand extends Command implements SignalableCommandInterface
     public function handleSignal(int $signal, int|false $previousExitCode = 0): int|false
     {
         if (SIGCHLD === $signal) {
-            // A worker finished. It is collected by the loop, which the signal has just woken,
-            // and not from here: collecting writes to the ledger, and a handler runs wherever
-            // the loop happens to be, a transaction of that same ledger included.
+            // Only wakes the loop, which collects the worker: collecting writes to the ledger,
+            // and a handler could interrupt a ledger transaction.
             return false;
         }
 

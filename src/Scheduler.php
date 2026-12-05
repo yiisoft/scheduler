@@ -51,9 +51,6 @@ use function usleep;
  * The daemon loop sleeps until the next scheduled run instead of polling on a fixed interval
  * and, given a {@see WorkerLauncher} and a schedule with a ledger, starts a fresh worker process
  * per due task so tasks sharing a due time start together instead of blocking one another.
- *
- * A worker is a new PHP process, not a copy of this one: it builds its own application, opens
- * its own connections, and inherits nothing of the planner but standard output and error.
  */
 final class Scheduler
 {
@@ -62,9 +59,6 @@ final class Scheduler
      */
     private const TERMINATION_TIMEOUT_SECONDS = 5;
 
-    /**
-     * How long a killed worker is waited for before it is given up on as uncollected.
-     */
     private const KILL_WAIT_SECONDS = 1;
 
     /**
@@ -77,17 +71,11 @@ final class Scheduler
     /** @var array<string, TaskGenerator> */
     private array $generators = [];
     private bool $shouldStop = false;
-    /**
-     * @var array<int, array{RecurringTask, TaskContext, WorkerHandle, ExecutionRecord}> Worker
-     * process id to its task, its run, its handle and the record it was launched under.
-     */
+    /** @var array<int, array{RecurringTask, TaskContext, WorkerHandle, ExecutionRecord}> By pid. */
     private array $children = [];
-    /**
-     * @var list<WorkerHandle> Workers let go without an envelope, collected so that they do
-     * not linger as zombies. Nothing is recorded about them: none of them ran anything.
-     */
+    /** @var list<WorkerHandle> Let go without an envelope; kept only to be collected. */
     private array $abandoned = [];
-    /** @var array<string, true> The warnings given once per process, by what they are about. */
+    /** @var array<string, true> */
     private array $warned = [];
     private bool $terminating = false;
     /**
@@ -133,14 +121,10 @@ final class Scheduler
      * A task failure that no listener ignored does not stop the tick: the remaining due tasks
      * still run, and the first such failure is thrown once they did.
      *
-     * @param bool $concurrent Start a fresh worker process per due task, so tasks due at the same
-     * time run in parallel instead of blocking one another. Requires a {@see WorkerLauncher} and,
-     * per schedule, a ledger: a worker runs only what the ledger says it holds. Without the
-     * launcher the tasks run one after another, and so do the tasks of a schedule without a
-     * ledger; either is logged once as a warning. A task failure then surfaces as a
-     * RuntimeException when the worker is collected, and the PostRunEvent result is null
-     * because the outcome cannot cross the process boundary. A task whose previous run is still
-     * going is skipped rather than started a second time.
+     * @param bool $concurrent Start a worker process per due task. Needs a {@see WorkerLauncher}
+     * and a ledger on the schedule, otherwise tasks run one after another with a warning. A task
+     * failure surfaces when the worker is collected, and PostRunEvent's result is null. A task
+     * whose previous run is still going is skipped.
      * @param int|null $maxProcesses The most task processes to have running at once, null for
      * no limit. Once that many are running, the next due task waits for one of them to finish
      * instead of being started alongside them.
@@ -404,11 +388,8 @@ final class Scheduler
     }
 
     /**
-     * Runs the execution an envelope names, in this process, as a worker of these schedules.
-     *
-     * For an application whose worker entrypoint builds a scheduler anyway, such as a console
-     * command. One that wants nothing built before the ledger has agreed uses {@see Worker}
-     * directly, with factories for the schedule and the handler.
+     * Runs the execution an envelope names, as a worker. To build nothing before the ledger
+     * agrees, use {@see Worker} directly instead.
      *
      * @return int One of the {@see Worker} `EXIT_*` codes.
      */
@@ -696,11 +677,8 @@ final class Scheduler
     }
 
     /**
-     * Starts a claimed run in a worker of its own, or runs it here where it cannot have one.
-     *
-     * The pre-run event and the before listeners run in the planner, so cancellation never
-     * pays for a process; the post-run and failure events are dispatched back in the planner
-     * when the worker is collected.
+     * Starts a claimed run in a worker, or runs it here when the schedule has no ledger. Events
+     * and listeners run in the planner.
      */
     private function startTask(RecurringTask $task, TaskContext $context, ?Throwable &$failure): void
     {
@@ -708,8 +686,6 @@ final class Scheduler
         $ledger = $generator->getSchedule()->getLedger();
         $execution = $generator->execution($context);
 
-        // A worker runs only what the ledger says it holds, so a schedule without one has no
-        // worker to give its runs to.
         if (null === $ledger || null === $execution) {
             $this->warnOnce(
                 'ledger:' . $context->scheduleName,
@@ -749,8 +725,6 @@ final class Scheduler
         }
 
         try {
-            // Checked before anything is claimed or started: an identity the envelope cannot
-            // carry would be refused by every worker, every time.
             WorkerEnvelope::forRecord($execution);
         } catch (InvalidWorkerEnvelopeException $error) {
             $this->decline($ledger, $execution, ExecutionOutcome::Cancelled);
@@ -760,12 +734,10 @@ final class Scheduler
             return;
         }
 
-        // Claimed before the listeners run, so that a run another planner holds never reaches
-        // a before listener whose after or failure counterpart would then never be called.
+        // Claimed before the listeners, so a refused claim leaves no before without an after.
         $claim = $ledger->claim($identity, $execution->authority, $this->clock->now());
 
         if (!$claim->isAccepted()) {
-            // Another planner holds it, or holds a later attempt at it: it is that one's to run.
             $this->logger->warning(
                 'Task {id} of schedule {schedule} is not started here: the ledger refused the claim ({status}).',
                 ['id' => $context->taskId, 'schedule' => $context->scheduleName, 'status' => $claim->status->name],
@@ -786,10 +758,7 @@ final class Scheduler
         try {
             $handle = ($this->workers ?? throw new WorkerLaunchException('No worker launcher is configured.'))->launch();
         } catch (WorkerLaunchException $error) {
-            // The checkpoint is resolved whatever the ledger says, so the run is not left
-            // claimed by a planner that is very much alive and will never come back to it.
             try {
-                // Nothing started, and that is proven: the next attempt repeats nothing.
                 $ledger->recordLaunch($identity, $execution->authority, LaunchFact::ProvenNotStarted, null, $this->clock->now());
             } catch (Throwable $ledgerError) {
                 $failure = $this->firstFailure($failure, $ledgerError);
@@ -815,10 +784,7 @@ final class Scheduler
         }
 
         if (null === $launch || !$launch->isAccepted() || null === $launch->record) {
-            // Not recorded, so the worker would find nothing to agree with: let it go before it
-            // builds anything. The run is resolved as failed in the checkpoint rather than left
-            // claimed by this planner for the whole reclaim window; the ledger record, claimed
-            // and with no launch on it, is recovery's to decide.
+            // The worker would be refused anyway; let it go and leave the record to recovery.
             $handle->abandon();
             $this->abandoned[] = $handle;
 
@@ -834,8 +800,6 @@ final class Scheduler
 
         $this->children[$handle->pid] = [$task, $context, $handle, $launch->record];
 
-        // A worker that is gone before it read its envelope is collected like any other: the
-        // ledger has its launch, and it ends without an outcome.
         $handle->send(WorkerEnvelope::forRecord($launch->record));
 
         try {
@@ -891,12 +855,8 @@ final class Scheduler
     }
 
     /**
-     * Records that a run was not started here, where the record is one this planner just
-     * admitted and nothing has claimed yet.
-     *
-     * A record already claimed or launched is another attempt's, possibly a worker of this
-     * very planner still making the run: an outcome written over it would stand, and the
-     * worker's own would be refused.
+     * Records a run not started here, but only on a record nobody has claimed yet: an outcome
+     * written over a running attempt would stand, and its worker's would be refused.
      */
     private function decline(
         LedgerCommandInterface $ledger,
@@ -911,11 +871,8 @@ final class Scheduler
     }
 
     /**
-     * Turns what a worker left behind into the same events an inline run would have produced.
-     *
-     * The outcome is the one the worker recorded in the ledger. Its exit status is evidence
-     * that it stopped and of nothing else, so a worker that ended without recording an outcome
-     * is a failure here whatever it exited with, and its record stays without one.
+     * Dispatches the events for a finished worker. The outcome is what the worker recorded in
+     * the ledger; one that recorded none failed, whatever it exited with.
      */
     private function handleWorkerExit(
         RecurringTask $task,
@@ -967,9 +924,7 @@ final class Scheduler
         $this->reportFailure($task, $context, new RuntimeException(self::describeExit($outcome, $observation)), $failure);
     }
 
-    /**
-     * Gives up the worker's process in the ledger and reads back what the work came to.
-     */
+    /** Releases the worker's process in the ledger and reads back the outcome. */
     private function releaseWorker(Schedule $schedule, ExecutionRecord $execution, ProcessObservation $observation): ?ExecutionOutcome
     {
         $ledger = $schedule->getLedger();
@@ -1008,10 +963,7 @@ final class Scheduler
         return sprintf('The worker process %s without recording an outcome.%s', $how, $why);
     }
 
-    /**
-     * Tells the failure event and listeners about a run that failed, and throws it unless one
-     * of them ignored it or the loop is running.
-     */
+    /** Dispatches a failure, and throws it unless it was ignored or the loop is running. */
     private function reportFailure(RecurringTask $task, TaskContext $context, Throwable $error, ?Throwable $failure = null): void
     {
         $schedule = $this->generators[$context->scheduleName]->getSchedule();
@@ -1040,7 +992,6 @@ final class Scheduler
         }
     }
 
-    /** Logs a warning the first time it applies, and not again for the life of this object. */
     private function warnOnce(string $key, string $message): void
     {
         if (isset($this->warned[$key])) {
@@ -1078,19 +1029,9 @@ final class Scheduler
     }
 
     /**
-     * Records what became of a worker collected during shutdown, and forgets it.
-     *
-     * A claim outlives the process that holds it, so a run left claimed here is handed out
-     * again by the next scheduler and its task runs a second time — including one that had
-     * finished its work and was only signalled on the way out. No event is dispatched: a
-     * shutdown is not a task failure, which is what the caller's documentation says. A worker
-     * that could not be collected leaves the run claimed and its process held in the ledger,
-     * because nothing was learned about it.
-     *
-     * A failure to record is handed back rather than thrown: every other worker still has to be
-     * stopped and collected, and one that cannot be written about would otherwise leave the
-     * ones behind it running with nobody to collect them. The run it belongs to stays claimed
-     * until its reclaim window runs out, which is what an unrecorded outcome always means.
+     * Records a worker collected during shutdown, without events. A worker never collected
+     * stays claimed. A failure is returned rather than thrown, so the other workers still get
+     * stopped.
      *
      * @param Throwable|null $failure The failure of an earlier worker, if any.
      *
@@ -1185,8 +1126,7 @@ final class Scheduler
 
         $this->abandoned = [];
 
-        // Every worker is stopped and collected before any outcome is written, so a slow or
-        // contested schedule lock cannot eat into the SIGTERM grace window or delay SIGKILL.
+        // Written only after every worker is stopped, so a slow lock cannot delay SIGKILL.
         $failure = null;
 
         foreach ($collected as [$pid, $context, $execution, $observation]) {

@@ -9,7 +9,6 @@ use Yiisoft\Scheduler\Ledger\ProcessObservation;
 
 use function fclose;
 use function fwrite;
-use function hrtime;
 use function is_resource;
 use function proc_close;
 use function proc_get_status;
@@ -17,11 +16,7 @@ use function proc_terminate;
 use function substr;
 
 /**
- * One worker process the planner launched, and the planner's only way to reach it.
- *
- * The scope it owns is that process and nothing else. Whatever the worker starts in turn is
- * the worker's: stopping the worker asks it to stop them, and a descendant that escapes that
- * is not claimed to be contained by anything here.
+ * A worker process the planner launched. It owns that process only, not what the worker starts.
  */
 final class WorkerHandle
 {
@@ -34,17 +29,14 @@ final class WorkerHandle
     /**
      * @param resource $process
      * @param resource|null $input
-     * @param array{running: bool, signaled: bool, termsig: int, exitcode: int}|null $exited What
-     * `proc_get_status()` said of a process already gone when it was first asked, which is the
-     * only time it says.
+     * @param array{running: bool, signaled: bool, termsig: int, exitcode: int}|null $exited The
+     * status of a process already gone at launch, whose exit code cannot be read again.
      */
     public function __construct(
         private $process,
         private $input,
         public readonly int $pid,
         public readonly LaunchDescription $description,
-        /** When the process was started, by the monotonic clock: not when its task began. */
-        public readonly int|float $launchedAt = 0,
         ?array $exited = null,
     ) {
         if (null !== $exited) {
@@ -59,13 +51,9 @@ final class WorkerHandle
     }
 
     /**
-     * Hands the worker its envelope, which is what lets it go on.
+     * Sent only once the launch is recorded, since the worker checks the ledger for itself.
      *
-     * Only once its launch is durably recorded: a worker checks the ledger for the very
-     * process it is, and finds nothing to agree with before the launch is written.
-     *
-     * @return bool Whether all of it was written. A worker that went away before reading it
-     * leaves the rest unwritten, and the handle is then only good for collecting it.
+     * @return bool Whether all of it was written.
      */
     public function send(WorkerEnvelope $envelope): bool
     {
@@ -92,20 +80,13 @@ final class WorkerHandle
         return true;
     }
 
-    /**
-     * Lets the worker go without an envelope, which it reads as the launch being given up:
-     * it ends without building anything of the application.
-     */
+    /** Closes the input without an envelope, so the worker ends without building anything. */
     public function abandon(): void
     {
         $this->closeInput();
     }
 
-    /**
-     * What was seen of the process once it is gone, or null while it is still running.
-     *
-     * The exit status can only be read once, so it is kept here once it is.
-     */
+    /** What was seen of the process once it is gone, or null while it is running. */
     public function poll(): ?ProcessObservation
     {
         if (null !== $this->observation) {
@@ -133,7 +114,6 @@ final class WorkerHandle
         return null === $this->poll();
     }
 
-    /** Asks the worker to stop, which it may take its time over. */
     public function terminate(): void
     {
         if (null === $this->poll()) {
@@ -141,18 +121,11 @@ final class WorkerHandle
         }
     }
 
-    /** Stops the worker without asking. */
     public function kill(): void
     {
         if (null === $this->poll()) {
             proc_terminate($this->process, self::SIGKILL);
         }
-    }
-
-    /** How long the worker has been running, in seconds since its launch. */
-    public function age(): float
-    {
-        return (hrtime(true) - $this->launchedAt) / 1e9;
     }
 
     /**

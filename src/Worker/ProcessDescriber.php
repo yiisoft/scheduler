@@ -15,13 +15,8 @@ use function substr;
 use function trim;
 
 /**
- * Describes a process well enough for {@see LaunchDescription::contradicts()} to tell it apart
- * from another one that later gets the same pid.
- *
- * The planner describes the worker it launched and the worker describes itself, through the
- * same code, so that the two descriptions are taken the same way and only differ where the
- * processes do. The boot id and the start time come from `/proc` and are left out wherever it
- * is not there to read.
+ * Describes a process for {@see LaunchDescription::contradicts()}. Boot id and start time come
+ * from `/proc` and are null where it is missing.
  */
 final class ProcessDescriber
 {
@@ -50,12 +45,7 @@ final class ProcessDescriber
         return false === $id || '' === trim($id) ? null : trim($id);
     }
 
-    /**
-     * The start time of the process in clock ticks since boot: field 22 of its `stat`.
-     *
-     * Read from after the last closing parenthesis, since the command name before it is in
-     * parentheses and may hold spaces and parentheses of its own.
-     */
+    /** Field 22 of `/proc/<pid>/stat`, read after the command name, which may hold spaces. */
     private static function startTime(int $pid): ?string
     {
         $file = '/proc/' . $pid . '/stat';
@@ -76,7 +66,6 @@ final class ProcessDescriber
             return null;
         }
 
-        // Field 3 (the state) is the first after the name, so field 22 is the twentieth.
         $fields = explode(' ', trim(substr($stat, $end + 2)));
 
         return $fields[19] ?? null;

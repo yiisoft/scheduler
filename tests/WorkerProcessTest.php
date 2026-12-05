@@ -90,8 +90,6 @@ final class WorkerProcessTest extends TestCase
             usleep(50_000);
 
             foreach (glob("$this->dir/*") ?: [] as $file) {
-                // A worker still closing its own connection keeps the file a moment longer
-                // there, which is no failure of the test.
                 @unlink($file);
             }
 
@@ -363,8 +361,7 @@ final class WorkerProcessTest extends TestCase
             'state',
             $clock,
             $dispatcher,
-            // A bootstrap that fails before the envelope is read, and quietly: whatever a
-            // worker writes goes to the planner's own error output.
+            // Fails quietly: a worker's stderr is the planner's, and Infection stops on it.
             launcher: new WorkerLauncher([PHP_BINARY, '-r', 'exit(255);']),
         );
 
@@ -456,9 +453,6 @@ final class WorkerProcessTest extends TestCase
 
     public function testEveryMissedRunOfACatchUpIsStartedWhileTheyQueueForOneSlot(): void
     {
-        // Concurrent generation claims all three missed runs before starting any of them, and
-        // they share the one checkpoint record. Mistaking the earlier two for runs some other
-        // scheduler took over loses the whole backlog but its last run.
         $clock = new TestClock();
         $logger = $this->logger();
         $scheduler = $this->scheduler('catch-up', $clock, logger: $logger);
@@ -576,10 +570,6 @@ final class WorkerProcessTest extends TestCase
         $this->assertNotNull($error);
     }
 
-    /**
-     * A shutdown that cannot record what became of one worker still has to stop the rest of
-     * them, and a log destination that fails as well does not change that.
-     */
     #[RequiresPhpExtension('pcntl')]
     #[RequiresPhpExtension('posix')]
     public function testShutdownStopsEveryWorkerWhenOutcomesAndTheirLogFail(): void
@@ -614,17 +604,11 @@ final class WorkerProcessTest extends TestCase
         }
 
         $this->assertFalse($scheduler->hasRunningChildren());
-        // Killed and collected, rather than left behind by a shutdown that gave up at the
-        // first outcome it could not record.
         $this->assertFalse(posix_kill($stubborn, 0));
         $this->assertInstanceOf(SchedulerRuntimeException::class, $error);
         $this->assertStringContainsString('Unable to persist the checkpoint', $error->getMessage());
     }
 
-    /**
-     * The window bounds every checkpoint claim, one whose worker is alive and still making the
-     * run included, so a run that outlasts it is handed out again.
-     */
     #[RequiresPhpExtension('posix')]
     public function testRunStillGoingWhenItsWindowRunsOutIsHandedOutAgain(): void
     {
@@ -665,18 +649,12 @@ final class WorkerProcessTest extends TestCase
         $this->drain($first);
     }
 
-    /**
-     * A planner that dies does not take its workers with it: the worker still holds the
-     * authority it was launched under and records what its run came to. Its process stays held
-     * in the ledger, since nobody was left to see it close.
-     */
     #[RequiresPhpExtension('posix')]
     public function testWorkerOutlivesAPlannerThatDiedAndRecordsItsOutcome(): void
     {
         $autoload = dirname(__DIR__) . '/vendor/autoload.php';
 
-        // To a file rather than a pipe: the worker inherits the planner's output, and a pipe
-        // would keep this waiting for the worker as well as the planner.
+        // A file, not a pipe: the worker inherits it and would keep a pipe open.
         exec(
             sprintf(
                 '%s %s %s %s > %s 2>&1',

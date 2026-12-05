@@ -23,19 +23,12 @@ use const SIG_IGN;
 use const SIGTERM;
 
 /**
- * Schedules that a test and the worker processes it starts both build, from this one file.
- *
- * A worker rebuilds its schedule rather than inheriting it, and runs a task only when the
- * schedule it built reads the same as the one the planner admitted the run under. Closures
- * are identified by where they are written, so the planner and its workers have to take them
- * from the same lines: these.
+ * Schedules built by both a test and its workers. Closures are identified by file and line,
+ * so both have to take them from here.
  */
 final class WorkerFixture
 {
-    /**
-     * Set by a test in the planner, and never in a worker: a worker that sees it inherited the
-     * planner's memory, which is what a fresh process must not do.
-     */
+    /** Set in the planner only; a worker that sees it inherited the planner's memory. */
     public static ?string $plannerState = null;
 
     public static function schedule(string $scenario, string $dir): Schedule
@@ -53,8 +46,7 @@ final class WorkerFixture
         };
 
         return match ($scenario) {
-            // Each waits for the other to have started; run one after another, the first would
-            // time out waiting for the second.
+            // Each waits for the other, so they only finish when run in parallel.
             'parallel' => (new Schedule())->task(
                 RecurringTask::cron('* * * * *', static function () use ($log, $wait, $dir): void {
                     $log('a.pid', (string) getmypid());
@@ -91,7 +83,6 @@ final class WorkerFixture
             ),
             'die' => (new Schedule())->task(
                 RecurringTask::cron('* * * * *', static function (): void {
-                    // Gone before it can say how it went, the way a worker that crashes is.
                     exit(3);
                 })->withId('die'),
             ),

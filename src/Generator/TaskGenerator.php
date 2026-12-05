@@ -216,12 +216,7 @@ final class TaskGenerator
      *
      * @return bool Whether the run is still this process's to start.
      */
-    /**
-     * The ledger record a run was admitted under, as admission returned it, or null when the
-     * schedule keeps no ledger.
-     *
-     * Held for as long as the context is, and no longer.
-     */
+    /** The ledger record a run was admitted under, or null without a ledger. */
     public function execution(TaskContext $context): ?ExecutionRecord
     {
         return $this->executions[$context] ?? null;
