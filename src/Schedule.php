@@ -32,7 +32,8 @@ final class Schedule
     private array $tasks = [];
     private ?LockInterface $lock = null;
     private ?CacheInterface $state = null;
-    private (LedgerCommandInterface&LedgerQueryInterface)|null $ledger = null;
+    /** @var (LedgerCommandInterface&LedgerQueryInterface)|null A nullable intersection is PHP 8.2. */
+    private ?LedgerCommandInterface $ledger = null;
     private bool $onlyLastMissedRun = false;
     private ?DateInterval $reclaimAfter = null;
     /** @var list<callable(TaskContext, RecurringTask): void> */
@@ -257,8 +258,10 @@ final class Schedule
 
     /**
      * @internal
+     *
+     * @return (LedgerCommandInterface&LedgerQueryInterface)|null
      */
-    public function getLedger(): (LedgerCommandInterface&LedgerQueryInterface)|null
+    public function getLedger(): ?LedgerCommandInterface
     {
         return $this->ledger;
     }

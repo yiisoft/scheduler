@@ -29,13 +29,13 @@ use Yiisoft\Scheduler\Tests\Support\WorkerFixture;
 use Yiisoft\Scheduler\Worker\WorkerLauncher;
 use DateTimeImmutable;
 
-use function array_map;
 use function dirname;
 use function exec;
 use function file;
 use function file_exists;
 use function file_get_contents;
 use function file_put_contents;
+use function gc_collect_cycles;
 use function glob;
 use function hash;
 use function is_dir;
@@ -81,12 +81,20 @@ final class WorkerProcessTest extends TestCase
             @file_put_contents("$this->dir/$file", '1');
         }
 
+        // Closes the connection, which Windows needs before the file can go.
         $this->ledger = null;
+        gc_collect_cycles();
         WorkerFixture::$plannerState = null;
 
         if (is_dir($this->dir)) {
             usleep(50_000);
-            array_map(unlink(...), glob("$this->dir/*") ?: []);
+
+            foreach (glob("$this->dir/*") ?: [] as $file) {
+                // A worker still closing its own connection keeps the file a moment longer
+                // there, which is no failure of the test.
+                @unlink($file);
+            }
+
             @rmdir($this->dir);
         }
     }

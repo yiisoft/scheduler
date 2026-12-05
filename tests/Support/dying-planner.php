@@ -47,4 +47,5 @@ while (!file_exists("$dir/runs") && microtime(true) < $deadline) {
     usleep(10_000);
 }
 
-posix_kill((int) getmypid(), \SIGKILL);
+// 9 rather than SIGKILL, which is defined by ext-pcntl and not ext-posix.
+posix_kill((int) getmypid(), 9);
