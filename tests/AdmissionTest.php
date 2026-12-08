@@ -28,6 +28,7 @@ use Yiisoft\Scheduler\Scheduler;
 use Yiisoft\Scheduler\Tests\Support\InMemoryCache;
 use Yiisoft\Scheduler\Tests\Support\StaleLedgerQueries;
 use Yiisoft\Scheduler\Tests\Support\TestClock;
+use Yiisoft\Scheduler\Tests\Support\WriteOnlyLedger;
 
 use function count;
 use function microtime;
@@ -51,6 +52,14 @@ final class AdmissionTest extends TestCase
         $this->expectExceptionMessage('at least one execution, 0 given');
 
         (new Schedule())->capacity(0);
+    }
+
+    public function testALedgerThatCannotBeReadIsRefused(): void
+    {
+        $this->expectException(LogicException::class);
+        $this->expectExceptionMessage('has to be read as well as written');
+
+        (new Schedule())->ledger(new WriteOnlyLedger());
     }
 
     #[RequiresPhpExtension('pcntl')]

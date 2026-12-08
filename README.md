@@ -475,10 +475,10 @@ predecessor started, and so does a planner on another host. Capacity comes back 
 execution gives the process up, and not when a planner stops or a worker is seen to exit.
 
 Without a ledger a schedule can only answer from the runs this process started, which is what
-it has always answered from, and a restart forgets them. The same holds for a ledger given only
-as something to write to: `Schedule::ledger()` reads the executions through the same object when
-it answers `LedgerQueryInterface`, and takes a second one when the two are separate, but a
-ledger that can only be written to leaves admission with nothing to read.
+it has always answered from, and a restart forgets them. A ledger has to be readable for the
+same reason: `Schedule::ledger()` reads the executions through the same object when it answers
+`LedgerQueryInterface`, takes a second one when the two are separate, and refuses a ledger that
+comes with neither.
 
 An execution counts from the moment a planner takes the right to launch it rather than from the
 moment its process exists, because the gap between the two is where a planner dies and leaves a

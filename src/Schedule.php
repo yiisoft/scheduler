@@ -103,18 +103,28 @@ final class Schedule
      * two leaves work the ledger knows about rather than work nothing remembers.
      *
      * The executions are read back through the same object where it answers
-     * {@see LedgerQueryInterface}, and through the second one where the two are separate. A
-     * ledger that can only be written to leaves {@see Admission} nothing to read, so overlap
-     * and capacity are then decided from the runs this process started and no others.
+     * {@see LedgerQueryInterface}, and through the second one where the two are separate: an
+     * application writing its executions through one service and reading them from a replica
+     * gives both. One of the two has to be there. A ledger that could only be written to would
+     * leave {@see Admission} deciding overlap and capacity from the runs of this process alone
+     * while the schedule says they are decided from the ledger, and would leave nobody able to
+     * tell which attempt holds an execution.
      */
     public function ledger(LedgerCommandInterface $ledger, ?LedgerQueryInterface $queries = null): static
     {
-        $this->ledger = $ledger;
+        $queries ??= $ledger instanceof LedgerQueryInterface ? $ledger : null;
 
-        // The two halves are usually one object, and are two parameters because they need not
-        // be: an application writing its executions through one service and reading them from
-        // a replica gives both.
-        $this->ledgerQueries = $queries ?? ($ledger instanceof LedgerQueryInterface ? $ledger : null);
+        if (null === $queries) {
+            throw new Exception\LogicException(sprintf(
+                'The ledger of a schedule has to be read as well as written: "%s" does not implement "%s", so give'
+                . ' what does as the second argument.',
+                $ledger::class,
+                LedgerQueryInterface::class,
+            ));
+        }
+
+        $this->ledger = $ledger;
+        $this->ledgerQueries = $queries;
 
         return $this;
     }
