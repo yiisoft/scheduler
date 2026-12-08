@@ -166,9 +166,11 @@ new PhpCommand('bin/console', ['app:report'], options: ['-d', 'memory_limit=1G',
 refused: PHP started with `-v` or `-l` exits with zero without running the script.
 
 A program is a process of the operating system's rather than a child the scheduler keeps track
-of. `schedule:work` shutting down signals the task processes it forked, and not the programs
-those started, so a program still running when its task is stopped carries on to its own end.
-Give one to a task when it can be left to finish.
+of. `schedule:work` shutting down signals the task processes it forked, and a task process
+passes the `SIGTERM` on to the program it started and ends once the program has. That needs
+`ext-pcntl` and `ext-posix`. A program that ignores `SIGTERM` is left running when the daemon
+resorts to `SIGKILL` after its five seconds, as is one started where those extensions are
+missing or on Windows, so give a task a program that stops when asked or can be left to finish.
 
 `CallableCommand::of()` names a service and a method instead of holding a callable. It is
 resolved by the container the executor was built with, which is the container of the process

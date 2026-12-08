@@ -5,7 +5,15 @@ declare(strict_types=1);
 namespace Yiisoft\Scheduler\Tests\Executor;
 
 use DateTimeImmutable;
+use PHPUnit\Framework\Attributes\RequiresPhpExtension;
 use PHPUnit\Framework\TestCase;
+use Psr\EventDispatcher\EventDispatcherInterface;
+use Yiisoft\Scheduler\Event\FailureEvent;
+use Yiisoft\Scheduler\Handler\CommandTaskHandler;
+use Yiisoft\Scheduler\RecurringTask;
+use Yiisoft\Scheduler\Schedule;
+use Yiisoft\Scheduler\Scheduler;
+use Yiisoft\Scheduler\Tests\Support\TestClock;
 use Yiisoft\Scheduler\Exception\LogicException;
 use Yiisoft\Scheduler\Exception\RuntimeException;
 use Yiisoft\Scheduler\Executor\CallableCommand;
@@ -18,16 +26,28 @@ use Yiisoft\Scheduler\Tests\Support\StubContainer;
 use Yiisoft\Scheduler\Trigger\CronExpressionTrigger;
 use Yiisoft\Scheduler\Executor\CommandInterface;
 
+use function array_map;
+use function explode;
 use function file_get_contents;
 use function file_put_contents;
 use function glob;
+use function intval;
+use function microtime;
 use function mkdir;
+use function pcntl_signal;
+use function pcntl_signal_get_handler;
+use function posix_kill;
 use function rmdir;
+use function sprintf;
 use function sys_get_temp_dir;
 use function tempnam;
 use function unlink;
+use function usleep;
 
 use const PHP_BINARY;
+use const SIG_DFL;
+use const SIGKILL;
+use const SIGTERM;
 
 /**
  * The three kinds this package ships, each doing the thing it stands for. None of them needs a
@@ -217,6 +237,103 @@ final class ExecutionTest extends TestCase
         $this->execute(new PhpCommand($script, [$output, '--version']));
 
         $this->assertSame('--version', file_get_contents($output), 'PHP answered with the script rather than with itself');
+    }
+
+    #[RequiresPhpExtension('pcntl')]
+    #[RequiresPhpExtension('posix')]
+    public function testAProgramIsStoppedWithTheTaskProcessThatStartedIt(): void
+    {
+        $file = $this->file();
+        $clock = new TestClock();
+
+        $schedule = (new Schedule())->task(
+            RecurringTask::cron('* * * * *', new ProcessCommand(
+                PHP_BINARY,
+                ['-r', 'file_put_contents($argv[1], getmypid() . " " . posix_getppid()); sleep(30);', $file],
+            )),
+        );
+
+        $dispatcher = new class implements EventDispatcherInterface {
+            /** @var list<string> */
+            public array $failures = [];
+
+            public function dispatch(object $event): object
+            {
+                if ($event instanceof FailureEvent) {
+                    $this->failures[] = $event->error->getMessage();
+                    $event->ignore();
+                }
+
+                return $event;
+            }
+        };
+
+        $scheduler = new Scheduler([$schedule], new CommandTaskHandler(ExecutorMap::standard()), $clock, $dispatcher);
+        $scheduler->tick();
+        $clock->advance('+1 minute');
+        $scheduler->tick(true);
+
+        $deadline = microtime(true) + 10;
+        while ('' === (string) file_get_contents($file) && microtime(true) < $deadline) {
+            usleep(10_000);
+        }
+
+        [$program, $taskProcess] = array_map(intval(...), explode(' ', (string) file_get_contents($file)) + [1 => '0']);
+        $this->assertGreaterThan(0, $program);
+        $this->assertGreaterThan(0, $taskProcess);
+
+        // What a scheduler shutting down sends to each task process it forked.
+        posix_kill($taskProcess, SIGTERM);
+
+        $deadline = microtime(true) + 10;
+        while ($scheduler->hasRunningChildren() && microtime(true) < $deadline) {
+            $scheduler->reapChildren();
+            usleep(10_000);
+        }
+
+        $left = posix_kill($program, 0);
+
+        if ($left) {
+            posix_kill($program, SIGKILL);
+        }
+
+        if ($scheduler->hasRunningChildren()) {
+            posix_kill($taskProcess, SIGKILL);
+            $this->fail('The task process ignored SIGTERM.');
+        }
+
+        $this->assertFalse($left, 'the program was left running behind its task process');
+        $this->assertSame(
+            [sprintf('The task process was terminated by signal %d.', SIGTERM)],
+            $dispatcher->failures,
+        );
+    }
+
+    #[RequiresPhpExtension('pcntl')]
+    public function testAProcessHandlingTheSignalItselfKeepsItsHandler(): void
+    {
+        $file = $this->file();
+        $handler = static function (): void {};
+        pcntl_signal(SIGTERM, $handler);
+
+        try {
+            $this->execute(new ProcessCommand(PHP_BINARY, ['-r', 'file_put_contents($argv[1], "ran");', $file]));
+
+            $this->assertSame('ran', file_get_contents($file));
+            $this->assertSame($handler, pcntl_signal_get_handler(SIGTERM));
+        } finally {
+            pcntl_signal(SIGTERM, SIG_DFL);
+        }
+    }
+
+    #[RequiresPhpExtension('pcntl')]
+    #[RequiresPhpExtension('posix')]
+    public function testAProgramEndedByASignalIsAFailedTask(): void
+    {
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessage(sprintf('program was terminated by signal %d', SIGKILL));
+
+        $this->execute(new ProcessCommand(PHP_BINARY, ['-r', 'posix_kill(getmypid(), SIGKILL);']));
     }
 
     private function execute(object $command): mixed
