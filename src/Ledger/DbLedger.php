@@ -7,6 +7,7 @@ namespace Yiisoft\Scheduler\Ledger;
 use DateTimeImmutable;
 use DateTimeZone;
 use Yiisoft\Db\Connection\ConnectionInterface;
+use Yiisoft\Db\Expression\Expression;
 use Yiisoft\Db\Schema\Column\ColumnBuilder;
 use Throwable;
 use Yiisoft\Scheduler\Exception\LogicException;
@@ -15,7 +16,6 @@ use Yiisoft\Scheduler\Exception\RuntimeException;
 use function hash;
 use function in_array;
 use function is_bool;
-use function is_callable;
 use function is_int;
 use function is_numeric;
 use function is_scalar;
@@ -49,6 +49,8 @@ final class DbLedger implements LedgerCommandInterface, LedgerQueryInterface
      * and a record written under one timezone is read back the same instant under another.
      */
     private const DATE_FORMAT = 'Y-m-d H:i:s.u';
+
+    private bool $schemaLoaded = false;
 
     public function __construct(
         private readonly ConnectionInterface $db,
@@ -102,6 +104,8 @@ final class DbLedger implements LedgerCommandInterface, LedgerQueryInterface
         DateTimeImmutable $at,
         DateTimeImmutable $recoveryDeadline,
     ): ExecutionRecord {
+        $this->loadSchema();
+
         /** @var ExecutionRecord */
         return $this->db->transaction(function () use ($identity, $sourceRevision, $at, $recoveryDeadline) {
             // Insert, and on a row that is already there change nothing: the second admission of
@@ -159,8 +163,8 @@ final class DbLedger implements LedgerCommandInterface, LedgerQueryInterface
             $identity,
             $authority,
             true,
-            ['phase' => ExecutionPhase::Admitted->value],
-            [
+            static fn(ExecutionRecord $record): bool => ExecutionPhase::Admitted === $record->phase,
+            static fn(): array => [
                 'phase' => ExecutionPhase::Claimed->value,
                 'claimed_at' => self::writeDate($at),
             ],
@@ -198,24 +202,20 @@ final class DbLedger implements LedgerCommandInterface, LedgerQueryInterface
             $identity,
             $authority,
             false,
-            [
-                'and',
-                ['not', ['claimed_at' => null]],
-                ['launch' => LaunchFact::None->value],
-                ['process_host' => null],
-            ],
-            [
+            static fn(ExecutionRecord $record): bool => null !== $record->claimedAt
+                && (ExecutionPhase::Claimed === $record->phase || $record->isTerminal())
+                && LaunchFact::None === $record->launch
+                && !$record->holdsProcess(),
+            static fn(ExecutionRecord $record): array => [
+                // An outcome already in stays the phase, and a process it turns out to hold
+                // puts the row back in the backlog until that process is given up.
+                'phase' => $record->isTerminal() ? ExecutionPhase::Terminal->value : ExecutionPhase::Launched->value,
+                'unresolved' => !$record->isTerminal() || null !== $process,
                 'launch' => $launch->value,
                 'process_host' => $process?->host,
                 'process_pid' => $process?->pid,
                 'process_boot_id' => $process?->bootId,
                 'process_started_at' => $process?->startedAt,
-            ],
-            [
-                [['phase' => ExecutionPhase::Claimed->value], ['phase' => ExecutionPhase::Launched->value]],
-                // An outcome already in stays the phase, and a process it turns out to hold
-                // puts the row back in the backlog until that process is given up.
-                [['phase' => ExecutionPhase::Terminal->value], ['unresolved' => null !== $process]],
             ],
         );
 
@@ -239,15 +239,12 @@ final class DbLedger implements LedgerCommandInterface, LedgerQueryInterface
             $authority,
             true,
             null,
-            [
+            static fn(ExecutionRecord $record): array => [
                 'phase' => ExecutionPhase::Terminal->value,
+                // An outcome does not end the backlog while the process is still held.
+                'unresolved' => $record->holdsProcess(),
                 'outcome' => $outcome->value,
                 'resolved_at' => self::writeDate($at),
-            ],
-            // An outcome does not end the backlog while the process is still held.
-            [
-                [['process_host' => null], ['unresolved' => false]],
-                [['not', ['process_host' => null]], ['unresolved' => true]],
             ],
         );
     }
@@ -266,20 +263,17 @@ final class DbLedger implements LedgerCommandInterface, LedgerQueryInterface
             $identity,
             $authority,
             false,
-            ['not', ['process_host' => null]],
-            [
+            static fn(ExecutionRecord $record): bool => $record->holdsProcess(),
+            static fn(ExecutionRecord $record): array => [
                 'process_host' => null,
                 'process_pid' => null,
                 'process_boot_id' => null,
                 'process_started_at' => null,
+                // Giving up the process ends the backlog only once the outcome is in.
+                'unresolved' => !$record->isTerminal(),
                 'observation' => null !== $observation,
                 'observation_exit_code' => $observation?->exitCode,
                 'observation_signal' => $observation?->signal,
-            ],
-            // Giving up the process ends the backlog only once the outcome is in.
-            [
-                [['phase' => ExecutionPhase::Terminal->value], ['unresolved' => false]],
-                [['<>', 'phase', ExecutionPhase::Terminal->value], ['unresolved' => true]],
             ],
         );
     }
@@ -292,43 +286,25 @@ final class DbLedger implements LedgerCommandInterface, LedgerQueryInterface
         // The process columns are deliberately left alone: replacing the authority does not
         // stop the worker the old one started, and a record that forgot it would leave nothing
         // for recovery to observe and stop counting against capacity.
-        //
-        // The attempt is read in the transaction that writes it, and the `WHERE` still carries
-        // the authority the caller named. An authority is minted from the attempt, so a record
-        // reauthorized in between carries one this caller did not name and the write applies
-        // to nothing.
         return $this->transition(
             $identity,
             $expected,
             true,
             null,
-            function (array $row) use ($identity): array {
-                $attempt = self::readInt($row['attempt']) + 1;
-
-                return [
-                    'authority' => ExecutionAuthority::forAttempt($identity, $attempt)->token,
-                    'attempt' => $attempt,
-                    'phase' => ExecutionPhase::Admitted->value,
-                    'launch' => LaunchFact::None->value,
-                    'claimed_at' => null,
-                ];
-            },
-            // Decided by the row being written rather than by one read a moment earlier, so a
-            // launch recorded in between is still counted. A previous attempt that started, or
-            // that may have, is why this is worth recording at all, and a claim nothing was
-            // said about afterwards is one that may have: it is what a planner leaves that
-            // stopped between starting the worker and writing it down. Any other row keeps
-            // what it already says, which is how a risk once recorded is never taken back off.
-            [
-                [
-                    [
-                        'or',
-                        ['launch' => [LaunchFact::Started->value, LaunchFact::Unknown->value]],
-                        ['and', ['launch' => LaunchFact::None->value], ['not', ['claimed_at' => null]]],
-                    ],
-                    ['may_have_run_before' => true],
-                ],
-                [[], []],
+            static fn(ExecutionRecord $record): array => [
+                // A previous attempt that started, or that may have, is why this is worth
+                // recording at all, and a claim nothing was said about afterwards is one that
+                // may have: it is what a planner leaves that stopped between starting the
+                // worker and writing it down. A risk once recorded is never taken back off.
+                'may_have_run_before' => $record->mayHaveRunBefore
+                    || LaunchFact::Started === $record->launch
+                    || LaunchFact::Unknown === $record->launch
+                    || (null !== $record->claimedAt && LaunchFact::None === $record->launch),
+                'authority' => ExecutionAuthority::forAttempt($identity, $record->attempt + 1)->token,
+                'attempt' => $record->attempt + 1,
+                'phase' => ExecutionPhase::Admitted->value,
+                'launch' => LaunchFact::None->value,
+                'claimed_at' => null,
             ],
         );
     }
@@ -429,82 +405,49 @@ final class DbLedger implements LedgerCommandInterface, LedgerQueryInterface
     }
 
     /**
-     * One atomic transition: the `WHERE` decides whether it happens, and the row count says
-     * whether it did.
+     * One transition, decided and written while the row is this transaction's alone.
+     *
+     * The row is written to before it is read, with a value it already has, which is what
+     * takes it: every database holds a row for the transaction that wrote to it, and two
+     * commands on one execution then run one after the other. What is read afterwards is the
+     * row as the last of them left it, the decision is made on that, and nothing can change it
+     * before the write below lands. A transition that depended on two columns used to be two
+     * statements with the other command free to commit between them, which turned away an
+     * outcome reported as a process was given up.
+     *
+     * Read after the write rather than before it for a second reason: under REPEATABLE READ,
+     * which is what MySQL gives by default, the first plain `SELECT` of a transaction fixes
+     * what every later read in it sees, and a write is not one.
+     *
+     * Every value written is an ordinary one. Nothing is left for the database to work out
+     * from a condition, which is not something every database lets an assignment be.
      *
      * @param bool $refuseTerminal Whether an outcome already recorded forbids the change.
-     * @param array<array-key, mixed>|null $allows What the row has to be for the change to be
-     * allowed at all, beyond not being finished with. It goes in the same `WHERE`, so the
-     * database decides it rather than a read taken a moment earlier.
-     * @param array<string, mixed>|callable(array<string, mixed>): array<string, mixed> $columns
-     * What to write, or how to work it out from the row as it stands. A callable is given the
-     * row as a read before the write found it, and the `WHERE` below still decides whether the
-     * write lands.
-     * @param list<array{array<array-key, mixed>, array<string, mixed>}> $cases What else to
-     * write, depending on the row: each is a condition and the columns written where it holds,
-     * tried in the order given until one of them finds the row. This is how a column is set
-     * from the others without an expression for the database to work out: every value written
-     * is an ordinary one, and what a condition may be an assignment of differs between
-     * databases where a `WHERE` does not.
+     * @param (callable(ExecutionRecord): bool)|null $allows What the record has to be for the
+     * change to be allowed at all, beyond not being finished with.
+     * @param callable(ExecutionRecord): array<string, mixed> $columns What to write, worked
+     * out from the record as it stands.
      */
     private function transition(
         ExecutionIdentity $identity,
         ExecutionAuthority $authority,
         bool $refuseTerminal,
-        ?array $allows,
-        array|callable $columns,
-        array $cases = [[[], []]],
+        ?callable $allows,
+        callable $columns,
     ): TransitionResult {
-        $condition = [
-            'and',
-            ['identity_key' => $identity->key(), 'authority' => $authority->token],
-        ];
-
-        if ($refuseTerminal) {
-            $condition[] = ['<>', 'phase', ExecutionPhase::Terminal->value];
-        }
-
-        if (null !== $allows) {
-            $condition[] = $allows;
-        }
-
-        if (is_callable($columns)) {
-            // Read before the transaction below rather than inside it. Under REPEATABLE READ,
-            // which is what MySQL gives by default, the first plain `SELECT` of a transaction
-            // fixes what every later read in it sees: the `UPDATE` would match the row as
-            // another connection has just left it while the re-read answered with the row as
-            // it was, and the loser of two concurrent calls would be handed a record still
-            // showing its own authority and told its phase was wrong rather than that it had
-            // been replaced. What is read here only works out the columns; the `WHERE` below
-            // is still what decides, so a row that moved in between matches nothing.
-            $current = $this->row($identity);
-            $columns = null === $current ? [] : $columns($current);
-        }
+        $this->loadSchema();
 
         /** @var TransitionResult */
-        return $this->db->transaction(function () use ($identity, $authority, $refuseTerminal, $columns, $condition, $cases) {
-            $changed = 0;
+        return $this->db->transaction(function () use ($identity, $authority, $refuseTerminal, $allows, $columns) {
+            $key = ['identity_key' => $identity->key()];
 
-            if ([] !== $columns) {
-                foreach ($cases as [$when, $also]) {
-                    $changed = $this->db->createCommand()->update(
-                        $this->table,
-                        $columns + $also,
-                        [] === $when ? $condition : [...$condition, $when],
-                    )->execute();
-
-                    if ($changed > 0) {
-                        break;
-                    }
-                }
-            }
+            $this->db->createCommand()->update(
+                $this->table,
+                ['attempt' => new Expression($this->db->getQuoter()->quoteColumnName('attempt'))],
+                $key,
+            )->execute();
 
             $row = $this->row($identity);
-
-            if ($changed > 0) {
-                /** @var array<string, mixed> $row */
-                return TransitionResult::accepted(self::record($row));
-            }
 
             if (null === $row) {
                 return TransitionResult::missing();
@@ -518,9 +461,20 @@ final class DbLedger implements LedgerCommandInterface, LedgerQueryInterface
                 return TransitionResult::staleAuthority($record);
             }
 
-            return $refuseTerminal && $record->isTerminal()
-                ? TransitionResult::alreadyTerminal($record)
-                : TransitionResult::phaseNotAllowed($record);
+            if ($refuseTerminal && $record->isTerminal()) {
+                return TransitionResult::alreadyTerminal($record);
+            }
+
+            if (null !== $allows && !$allows($record)) {
+                return TransitionResult::phaseNotAllowed($record);
+            }
+
+            $this->db->createCommand()->update($this->table, $columns($record), $key)->execute();
+
+            /** @var array<string, mixed> $written */
+            $written = $this->row($identity);
+
+            return TransitionResult::accepted(self::record($written));
         });
     }
 
@@ -564,6 +518,20 @@ final class DbLedger implements LedgerCommandInterface, LedgerQueryInterface
         }
 
         return $records;
+    }
+
+    /**
+     * Reads the schema outside the transaction. Read inside, it makes the transaction a reader
+     * first, and SQLite fails such a writer at once with "database is locked" instead of waiting.
+     */
+    private function loadSchema(): void
+    {
+        if ($this->schemaLoaded) {
+            return;
+        }
+
+        $this->db->getTableSchema($this->table);
+        $this->schemaLoaded = true;
     }
 
     /** @return array<string, mixed>|null */

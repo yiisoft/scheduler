@@ -93,11 +93,13 @@ final class TaskGenerator
             $heap = $this->heap();
             /** @var array<string, int> $walked How far this tick has gone into each backlog. */
             $walked = [];
-            // Read here rather than in the constructor: a scheduler builds its generators when
-            // it is built, and a task added to the schedule afterwards is still emitted by this
-            // tick. An occurrence admitted under a revision that does not describe its own task
-            // would send recovery back to the wrong configuration.
-            $revision = $this->schedule->getRevision() ?? self::revisionOf($this->schedule->tasks());
+            // Worked out in the tick rather than in the constructor: a scheduler builds its
+            // generators when it is built, and a task added to the schedule afterwards is still
+            // emitted by this tick. An occurrence admitted under a revision that does not
+            // describe its own task would send recovery back to the wrong configuration. Once
+            // per tick, and only when an occurrence is first admitted to a ledger: describing
+            // every task is work a tick with nothing due, or no ledger, has no use for.
+            $revision = null;
 
             while (!$heap->isEmpty() && $heap->top()[0] <= $now) {
                 $entry = $heap->extract();
@@ -148,7 +150,7 @@ final class TaskGenerator
                 // record is not durable yet. A ledger that cannot write throws, the checkpoint
                 // is not reached, and the occurrence stays due for the next process.
                 try {
-                    $this->admit($task->getId(), $time, $now, $revision);
+                    $revision = $this->admit($task->getId(), $time, $now, $revision);
                 } catch (Throwable $error) {
                     // The occurrence was taken off the pending runs above, and the one after it
                     // may have been put on them, while the checkpoint says nothing of either.
@@ -269,18 +271,26 @@ final class TaskGenerator
      *
      * Idempotent by identity, so a process that died between this and the checkpoint below it
      * admits the same occurrence again on the next pass and finds what it already wrote.
+     *
+     * @param string|null $sourceRevision The revision of the schedule, where an occurrence
+     * admitted earlier in the tick has had it worked out already.
+     *
+     * @return string|null That revision, for the occurrences behind this one. Null where there
+     * is no ledger, which is where nothing asks for it.
      */
     private function admit(
         string $taskId,
         DateTimeImmutable $occurrence,
         DateTimeImmutable $now,
-        string $sourceRevision,
-    ): void {
+        ?string $sourceRevision,
+    ): ?string {
         $ledger = $this->schedule->getLedger();
 
         if (null === $ledger) {
-            return;
+            return null;
         }
+
+        $sourceRevision ??= $this->schedule->getRevision() ?? self::revisionOf($this->schedule->tasks());
 
         $ledger->admit(
             new ExecutionIdentity($this->schedule->getName(), $taskId, $occurrence),
@@ -288,6 +298,8 @@ final class TaskGenerator
             $now,
             $now->add(new DateInterval(self::RECOVERY_WINDOW)),
         );
+
+        return $sourceRevision;
     }
 
     /**
