@@ -534,6 +534,18 @@ and nothing remembers; the next pass admits the same occurrence again and finds 
 because admission is idempotent. A missed run the schedule is configured to skip is never
 executed, so it is never admitted either.
 
+Each record keeps the revision of the schedule it was admitted under. Left alone, the revision
+is worked out from the tasks, their identifiers and what they describe themselves as, which
+falls short in two places: a closure is described by the file and line it was written at, so
+one release installed under two paths admits under two revisions and a closure whose body
+changed in place keeps the one it had; and a command or service named by a string is described
+by the name, whatever the code behind it has become. An application that knows what it deployed
+names it, and that value is what is recorded, the same on every host of the deployment:
+
+```php
+$schedule->revision($releaseTag);
+```
+
 `DbLedger` is the ledger to give it. It keeps the records in a database through
 [yiisoft/db](https://github.com/yiisoft/db), and SQLite is the default because it gives
 transactions without a server to operate:

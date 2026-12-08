@@ -176,6 +176,22 @@ final class DbLedgerTest extends LedgerContractTestCase
         $this->expectNotToPerformAssertions();
     }
 
+    public function testASetupStoppedBetweenTheTableAndItsIndexIsCompleted(): void
+    {
+        $this->ledger();
+        $this->connection()->createCommand('DROP INDEX idx_scheduler_execution_backlog')->execute();
+
+        $this->open()->createTable();
+
+        $name = $this->connection()
+            ->createCommand(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_scheduler_execution_backlog'",
+            )
+            ->queryScalar();
+
+        $this->assertSame('idx_scheduler_execution_backlog', $name);
+    }
+
     public function testAFinishedExecutionKeepsItsPlaceUntilTheProcessIsGivenUp(): void
     {
         // Whether a record is still open is a column now, so every transition that changes the

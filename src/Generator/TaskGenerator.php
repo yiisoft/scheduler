@@ -7,6 +7,7 @@ namespace Yiisoft\Scheduler\Generator;
 use DateInterval;
 use DateTimeImmutable;
 use Psr\Clock\ClockInterface;
+use Throwable;
 use Yiisoft\Scheduler\Exception\LogicException;
 use Yiisoft\Scheduler\Ledger\ExecutionIdentity;
 use Yiisoft\Scheduler\RecurringTask;
@@ -96,7 +97,7 @@ final class TaskGenerator
             // it is built, and a task added to the schedule afterwards is still emitted by this
             // tick. An occurrence admitted under a revision that does not describe its own task
             // would send recovery back to the wrong configuration.
-            $revision = self::revisionOf($this->schedule->tasks());
+            $revision = $this->schedule->getRevision() ?? self::revisionOf($this->schedule->tasks());
 
             while (!$heap->isEmpty() && $heap->top()[0] <= $now) {
                 $entry = $heap->extract();
@@ -146,7 +147,18 @@ final class TaskGenerator
                 // past it: nothing may acknowledge scheduling progress past an occurrence whose
                 // record is not durable yet. A ledger that cannot write throws, the checkpoint
                 // is not reached, and the occurrence stays due for the next process.
-                $this->admit($task->getId(), $time, $now, $revision);
+                try {
+                    $this->admit($task->getId(), $time, $now, $revision);
+                } catch (Throwable $error) {
+                    // The occurrence was taken off the pending runs above, and the one after it
+                    // may have been put on them, while the checkpoint says nothing of either.
+                    // Kept, those runs would have the next tick of this process carry on past
+                    // an occurrence with no record anywhere. Dropped, they are worked out again
+                    // from the checkpoint, which still has this occurrence due.
+                    $this->heap = null;
+
+                    throw $error;
+                }
 
                 $context = new TaskContext($this->schedule->getName(), $task->getId(), $task->getTrigger(), $time, $nextTime);
 

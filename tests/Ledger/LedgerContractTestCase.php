@@ -217,6 +217,60 @@ abstract class LedgerContractTestCase extends TestCase
         $this->assertTrue($ledger->find($risky)?->mayHaveRunBefore);
     }
 
+    public function testAClaimNothingWasSaidAboutAfterwardsIsADuplicateRisk(): void
+    {
+        $ledger = $this->ledger();
+
+        // The planner took the right to launch and was not heard from again: it may have
+        // stopped before starting the worker, or after.
+        $claimed = $this->identity(taskId: 'claimed');
+        $claimedRecord = $ledger->admit($claimed, 'rev-1', $this->at(), $this->at('+1 hour'));
+        $ledger->claim($claimed, $claimedRecord->authority, $this->at());
+        $ledger->reauthorize($claimed, $claimedRecord->authority, $this->at());
+
+        // Nobody took this one on at all.
+        $owed = $this->identity(taskId: 'owed');
+        $owedRecord = $ledger->admit($owed, 'rev-1', $this->at(), $this->at('+1 hour'));
+        $ledger->reauthorize($owed, $owedRecord->authority, $this->at());
+
+        $this->assertTrue($ledger->find($claimed)?->mayHaveRunBefore);
+        $this->assertFalse($ledger->find($owed)?->mayHaveRunBefore);
+    }
+
+    public function testALaunchIsWrittenDownAfterTheWorkerHasAlreadyReportedItsOutcome(): void
+    {
+        $ledger = $this->ledger();
+        $identity = $this->identity();
+
+        // The worker was quicker than the planner that started it.
+        $record = $ledger->admit($identity, 'rev-1', $this->at(), $this->at('+1 hour'));
+        $ledger->claim($identity, $record->authority, $this->at());
+        $ledger->recordOutcome($identity, $record->authority, ExecutionOutcome::Done, $this->at());
+
+        $this->assertSame([], $ledger->unresolved($identity->source, 10));
+
+        $launch = $ledger->recordLaunch($identity, $record->authority, LaunchFact::Started, $this->process(), $this->at());
+
+        $this->assertTrue($launch->isAccepted());
+
+        $after = $ledger->find($identity);
+
+        $this->assertNotNull($after);
+        $this->assertTrue($after->isTerminal(), 'the outcome stands');
+        $this->assertSame(ExecutionOutcome::Done, $after->outcome);
+        $this->assertSame(LaunchFact::Started, $after->launch);
+        $this->assertCount(1, $ledger->holdingProcess($identity->source, 10), 'the process is accounted for');
+        $this->assertCount(1, $ledger->unresolved($identity->source, 10));
+
+        $second = $ledger->recordLaunch($identity, $record->authority, LaunchFact::Started, $this->process(), $this->at());
+
+        $this->assertSame(TransitionStatus::AlreadyTerminal, $second->status, 'one receipt for one claim');
+
+        $ledger->releaseProcess($identity, $record->authority, new ProcessObservation(0), $this->at());
+
+        $this->assertSame([], $ledger->unresolved($identity->source, 10));
+    }
+
     public function testADuplicateRiskIsNeverTakenBackOff(): void
     {
         $ledger = $this->ledger();
