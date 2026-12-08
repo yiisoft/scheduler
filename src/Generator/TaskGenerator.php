@@ -77,8 +77,19 @@ final class TaskGenerator
                 // so it is handed out whatever the answer was.
                 $yield = true;
                 $nextTime = $task->getTrigger()->getNextRunDate($time);
-                $walked[$task->getId()] = ($walked[$task->getId()] ?? 0) + 1;
                 [$missedRuns, $limit] = $this->schedule->missedRunsOf($task);
+
+                if ($advance) {
+                    // The limit bounds the walk from the checkpoint, and a run handed out
+                    // again was not walked to.
+                    $walked[$task->getId()] = ($walked[$task->getId()] ?? 0) + 1;
+
+                    // $behind ends with the tick. One that ended partway through the missed
+                    // runs of a task leaves the rest to be found without the ones before them.
+                    if ($this->checkpoint->skippedSince($task->getId(), $time)) {
+                        $behind[$task->getId()] = true;
+                    }
+                }
 
                 if (null !== $nextTime) {
                     if ($nextTime <= $time) {
@@ -117,7 +128,7 @@ final class TaskGenerator
                 }
 
                 if (!$yield) {
-                    $this->checkpoint->write($task->getId(), $time, TaskStatus::Skipped);
+                    $this->checkpoint->write($task->getId(), $time, TaskStatus::Skipped, at: $now);
                     continue;
                 }
 

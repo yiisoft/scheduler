@@ -406,12 +406,13 @@ What holds for all three:
 - a tick that finds a single run due has missed nothing, so that run is emitted whichever answer
   the task gives. `Skip` means a task that fell behind does not catch up, not that it stops
   running;
-- a missed run is recorded as skipped rather than dropped. The checkpoint moves past it either
-  way, so the tick after this one starts where this one finished;
+- a run the answer discards is recorded as skipped rather than dropped. Under `All` that is none
+  of them, since every missed run is replayed. The checkpoint moves past a run either way, so
+  the tick after this one starts where this one finished;
 - a schedule with no checkpoint yet has no history to replay. The first tick writes down where
   the schedule starts and emits nothing before it, however old the clock is;
-- what a bounded tick does not reach stays behind the checkpoint, and the next tick carries on
-  from there — in the same process or in another one;
+- the runs a bounded tick does not reach remain due. The next tick asks for the dates after the
+  checkpoint and carries on from there — in the same process or in another one;
 - a bound counts the runs a task missed, and the run due now is not one of them: a tick that
   reaches it makes it even though the bound was already reached, so a task given a small bound
   catches up to now in the tick that gets there rather than one tick later;

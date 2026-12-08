@@ -277,6 +277,112 @@ final class MissedRunsTest extends TestCase
         );
     }
 
+    public function testARunTheSkipWasInterruptedBeforeIsSkippedByTheProcessThatFindsIt(): void
+    {
+        $clock = new TestClock();
+        $cache = new InMemoryCache();
+        $ran = 0;
+
+        $skip = RecurringTask::cron('* * * * *', static function () use (&$ran): void {
+            ++$ran;
+        })->withId('skip')->withMissedRuns(MissedRuns::Skip);
+        $other = RecurringTask::cron('* * * * *', static function (): void {})->withId('other');
+
+        $schedule = (new Schedule())->stateful($cache)->task($skip, $other);
+        $handler = new CallableTaskHandler();
+
+        (new Scheduler([$schedule], $handler, $clock))->tick();
+        $clock->advance('+2 minutes');
+
+        // Two runs of the task are due. A process records the first as skipped and ends at the
+        // run of the other task behind it, before it gets to the second.
+        $generator = new TaskGenerator($schedule, $clock);
+
+        foreach ($generator->getTasks() as $_) {
+            break;
+        }
+
+        unset($generator);
+
+        // Another process finds a single run of the task due, where the first found two.
+        (new Scheduler([$schedule], $handler, $clock))->tick();
+
+        $this->assertSame(0, $ran, 'the run was due when the task was found behind, so it is skipped with the rest');
+
+        $clock->advance('+1 minute');
+        (new Scheduler([$schedule], $handler, $clock))->tick();
+
+        $this->assertSame(1, $ran, 'a run that came due since then was not missed');
+    }
+
+    public function testARunDueSinceAnInterruptedTickSkippedTheOnesBeforeItIsMade(): void
+    {
+        $clock = new TestClock();
+        $cache = new InMemoryCache();
+        $ran = 0;
+
+        $skip = RecurringTask::cron('* * * * *', static function () use (&$ran): void {
+            ++$ran;
+        })->withId('skip')->withMissedRuns(MissedRuns::Skip);
+        $other = RecurringTask::cron('*/2 * * * *', static function (): void {})->withId('other');
+
+        $schedule = (new Schedule())->stateful($cache)->task($skip, $other);
+        $handler = new CallableTaskHandler();
+
+        (new Scheduler([$schedule], $handler, $clock))->tick();
+        $clock->advance('+2 minutes');
+
+        // The process skips both runs of the task and ends at the run of the other task behind
+        // them, so the tick is never recorded as evaluated to the end.
+        $generator = new TaskGenerator($schedule, $clock);
+
+        foreach ($generator->getTasks() as $_) {
+            break;
+        }
+
+        unset($generator);
+        $clock->advance('+1 minute');
+        (new Scheduler([$schedule], $handler, $clock))->tick();
+
+        $this->assertSame(1, $ran, 'the run was not due yet when the task was found behind');
+    }
+
+    public function testARecoveredRunIsNotCountedAgainstTheLimit(): void
+    {
+        $clock = new TestClock();
+        $cache = new InMemoryCache();
+        $ran = 0;
+
+        $task = RecurringTask::every(60, static function () use (&$ran): void {
+            ++$ran;
+        })->withId('minute')->withMissedRuns(MissedRuns::All, 2);
+
+        $schedule = (new Schedule())->stateful($cache)->reclaimAfter(1)->task($task);
+        $handler = new CallableTaskHandler();
+
+        (new Scheduler([$schedule], $handler, $clock))->tick();
+        $clock->advance('+1 minute');
+
+        // A process takes the run that is due and ends without saying what became of it.
+        $generator = new TaskGenerator($schedule, $clock);
+
+        foreach ($generator->getTasks() as $_) {
+            break;
+        }
+
+        unset($generator);
+
+        // Five more runs come due: four missed, and the run due now.
+        $clock->advance('+5 minutes');
+        (new Scheduler([$schedule], $handler, $clock))->tick();
+
+        $this->assertSame(3, $ran, 'the claimed run comes back, and two missed runs are replayed behind it');
+
+        (new Scheduler([$schedule], $handler, $clock))->tick();
+
+        $this->assertSame(6, $ran, 'two more missed runs, and the run due now behind them');
+    }
+
     public function testTheRunDueNowIsNotHeldBackByTheLimit(): void
     {
         $clock = new TestClock();

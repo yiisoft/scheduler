@@ -15,8 +15,9 @@ namespace Yiisoft\Scheduler;
  * from the readings it did not take, a reconciliation has to cover every window it was away
  * for, and a nightly report sent nine hours late is worse than not sent at all.
  *
- * A missed run is recorded as skipped rather than dropped: the checkpoint moves past it either
- * way, so the tick after this one starts where this one finished and no run is discovered twice.
+ * A run the answer discards is recorded as skipped rather than dropped: the checkpoint moves
+ * past a run either way, so the tick after this one starts where this one finished and no run is
+ * discovered twice.
  */
 enum MissedRuns: string
 {
@@ -37,7 +38,7 @@ enum MissedRuns: string
 
     /**
      * Every missed run runs, oldest first, at most as many in one tick as the limit allows.
-     * What a tick does not reach stays behind the checkpoint for the tick after it.
+     * What a tick does not reach remains due for the tick after it.
      */
     case All = 'all';
 }
