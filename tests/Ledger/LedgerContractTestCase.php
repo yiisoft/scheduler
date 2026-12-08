@@ -220,6 +220,59 @@ abstract class LedgerContractTestCase extends TestCase
         $this->assertSame([], $ledger->unresolved($identity->source, 10));
     }
 
+    public function testTheLaunchAndTheStartOfTheWorkAreKeptAsTwoMoments(): void
+    {
+        $ledger = $this->ledger();
+        $identity = $this->identity();
+
+        $record = $ledger->admit($identity, 'rev-1', $this->at(), $this->at('+1 hour'));
+        $ledger->claim($identity, $record->authority, $this->at());
+
+        $early = $ledger->recordStart($identity, $record->authority, $this->at('+1 second'));
+
+        $this->assertSame(TransitionStatus::PhaseNotAllowed, $early->status, 'nothing was launched to begin anything');
+
+        $ledger->recordLaunch($identity, $record->authority, LaunchFact::Started, $this->process(), $this->at('+2 seconds'));
+        $start = $ledger->recordStart($identity, $record->authority, $this->at('+5 seconds'));
+
+        $this->assertTrue($start->isAccepted());
+
+        $after = $ledger->find($identity);
+
+        $this->assertNotNull($after);
+        $this->assertEquals($this->at('+2 seconds'), $after->launchedAt);
+        $this->assertEquals($this->at('+5 seconds'), $after->startedAt);
+
+        $second = $ledger->recordStart($identity, $record->authority, $this->at('+6 seconds'));
+
+        $this->assertSame(TransitionStatus::PhaseNotAllowed, $second->status, 'the work begins once');
+        $this->assertEquals($this->at('+5 seconds'), $ledger->find($identity)?->startedAt);
+
+        // Another attempt starts from neither moment.
+        $ledger->reauthorize($identity, $record->authority, $this->at('+1 minute'));
+        $again = $ledger->find($identity);
+
+        $this->assertNotNull($again);
+        $this->assertNull($again->launchedAt);
+        $this->assertNull($again->startedAt);
+    }
+
+    public function testALaunchThatStartedNothingHasNoStartOfTheWork(): void
+    {
+        $ledger = $this->ledger();
+        $identity = $this->identity();
+
+        $record = $ledger->admit($identity, 'rev-1', $this->at(), $this->at('+1 hour'));
+        $ledger->claim($identity, $record->authority, $this->at());
+        $ledger->recordLaunch($identity, $record->authority, LaunchFact::ProvenNotStarted, null, $this->at('+2 seconds'));
+
+        $start = $ledger->recordStart($identity, $record->authority, $this->at('+3 seconds'));
+
+        $this->assertSame(TransitionStatus::PhaseNotAllowed, $start->status);
+        $this->assertEquals($this->at('+2 seconds'), $ledger->find($identity)?->launchedAt);
+        $this->assertNull($ledger->find($identity)?->startedAt);
+    }
+
     public function testADuplicateRiskIsNeverTakenBackOff(): void
     {
         $ledger = $this->ledger();

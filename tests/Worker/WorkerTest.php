@@ -55,7 +55,13 @@ final class WorkerTest extends TestCase
         $this->assertCount(1, $this->ran);
         $this->assertSame('report', $this->ran[0]->taskId);
         $this->assertEquals($record->identity->occurrence, $this->ran[0]->triggeredAt);
-        $this->assertSame(ExecutionOutcome::Done, $this->ledger->find($record->identity)?->outcome);
+
+        $after = $this->ledger->find($record->identity);
+
+        $this->assertNotNull($after);
+        $this->assertSame(ExecutionOutcome::Done, $after->outcome);
+        $this->assertNotNull($after->launchedAt);
+        $this->assertNotNull($after->startedAt, 'written before the work began');
     }
 
     public function testFailingTaskIsRecordedAsFailed(): void

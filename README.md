@@ -280,6 +280,11 @@ The process the daemon starts has to be the worker itself. A wrapper that forks 
 `exec`s it, such as a shell script without `exec`, `sudo` or `timeout`, runs the
 worker in another process, and every run is refused at step 2.
 
+The record keeps two moments of an attempt: when its launch was recorded, and when its worker
+recorded that it was beginning the task, which it does before running it. They are what a limit
+on how long a worker may take to begin, or to finish, is measured from; nothing enforces one
+yet.
+
 A worker refused at any step exits without running the task, with one of the `Worker::EXIT_*`
 codes, and the daemon reports it as a failure. The outcome the worker records in the ledger is
 what the daemon reports once the worker is gone. The exit status is only evidence that the

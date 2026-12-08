@@ -137,6 +137,7 @@ final class InMemoryLedger implements LedgerCommandInterface, LedgerQueryInterfa
                 phase: $record->isTerminal() ? ExecutionPhase::Terminal : ExecutionPhase::Launched,
                 launch: $launch,
                 process: $process,
+                launchedAt: $at,
             ),
         );
 
@@ -147,6 +148,22 @@ final class InMemoryLedger implements LedgerCommandInterface, LedgerQueryInterfa
         }
 
         return $result;
+    }
+
+    public function recordStart(
+        ExecutionIdentity $identity,
+        ExecutionAuthority $authority,
+        DateTimeImmutable $at,
+    ): TransitionResult {
+        return $this->transition(
+            $identity,
+            $authority,
+            true,
+            static fn(ExecutionRecord $record): bool => ExecutionPhase::Launched === $record->phase
+                && LaunchFact::Started === $record->launch
+                && null === $record->startedAt,
+            static fn(ExecutionRecord $record): ExecutionRecord => self::with($record, startedAt: $at),
+        );
     }
 
     public function recordOutcome(
@@ -218,6 +235,8 @@ final class InMemoryLedger implements LedgerCommandInterface, LedgerQueryInterfa
                 launch: LaunchFact::None,
                 claimedAt: null,
                 clearClaimedAt: true,
+                // The moments of the attempt before it are that attempt's.
+                clearAnchors: true,
                 // A previous attempt that started, or that may have, is the whole reason this
                 // is worth recording: the work may be about to happen for the second time. A
                 // claim nothing was said about afterwards is one that may have: it is what a
@@ -377,6 +396,9 @@ final class InMemoryLedger implements LedgerCommandInterface, LedgerQueryInterfa
         bool $clearClaimedAt = false,
         ?DateTimeImmutable $resolvedAt = null,
         ?bool $mayHaveRunBefore = null,
+        ?DateTimeImmutable $launchedAt = null,
+        ?DateTimeImmutable $startedAt = null,
+        bool $clearAnchors = false,
     ): ExecutionRecord {
         return new ExecutionRecord(
             identity: $record->identity,
@@ -395,6 +417,8 @@ final class InMemoryLedger implements LedgerCommandInterface, LedgerQueryInterfa
             claimedAt: $clearClaimedAt ? null : ($claimedAt ?? $record->claimedAt),
             resolvedAt: $resolvedAt ?? $record->resolvedAt,
             mayHaveRunBefore: $mayHaveRunBefore ?? $record->mayHaveRunBefore,
+            launchedAt: $clearAnchors ? null : ($launchedAt ?? $record->launchedAt),
+            startedAt: $clearAnchors ? null : ($startedAt ?? $record->startedAt),
         );
     }
 }

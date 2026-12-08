@@ -303,6 +303,14 @@ final class UnwritableLedger implements LedgerCommandInterface, LedgerQueryInter
         throw new RuntimeException('The ledger could not be written to.');
     }
 
+    public function recordStart(
+        ExecutionIdentity $identity,
+        ExecutionAuthority $authority,
+        DateTimeImmutable $at,
+    ): TransitionResult {
+        throw new RuntimeException('The ledger could not be written to.');
+    }
+
     public function recordOutcome(
         ExecutionIdentity $identity,
         ExecutionAuthority $authority,
@@ -413,6 +421,11 @@ final class AdmittedLedger implements LedgerCommandInterface, LedgerQueryInterfa
         DateTimeImmutable $at,
     ): TransitionResult {
         return $this->ledger->recordLaunch($identity, $authority, $launch, $process, $at);
+    }
+
+    public function recordStart(ExecutionIdentity $identity, ExecutionAuthority $authority, DateTimeImmutable $at): TransitionResult
+    {
+        return $this->ledger->recordStart($identity, $authority, $at);
     }
 
     public function recordOutcome(

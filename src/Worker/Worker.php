@@ -108,6 +108,21 @@ final class Worker
             $next,
         );
 
+        // Written before the work begins and decided by the ledger: the moment is what a limit
+        // on the run is counted from, and a second process taking itself for this worker is
+        // refused here rather than running the task a second time.
+        $start = $this->ledger->recordStart($identity, $envelope->authority, $this->clock->now());
+
+        if (!$start->isAccepted()) {
+            $this->logger->warning(
+                'Worker for task {task} of schedule {schedule}, attempt {attempt}, refused: the ledger did not'
+                . ' record its start ({status}).',
+                [...$log, 'status' => $start->status->name],
+            );
+
+            return self::EXIT_REJECTED;
+        }
+
         try {
             $handler()->handle($task->getTask(), $context);
             $outcome = ExecutionOutcome::Done;
