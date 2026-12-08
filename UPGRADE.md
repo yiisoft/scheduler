@@ -21,6 +21,15 @@ application when you upgrade the package from one version to another.
   takeover is worth more than the certainty that the process is gone, keeping it longer than
   the slowest tick.
 
+- The checkpoint of a schedule is kept under its name with surrounding and doubled whitespace
+  taken out and in lower case, the same name its owner is found by. Nothing changes for a name
+  already written that way, `default` included. A checkpoint written under any other spelling
+  is still read by a process whose schedule is spelled exactly as it was then, for as long as
+  nothing has been written under the new key, and everything recorded from then on goes under
+  the new key. Keep the spelling through the upgrade: a process given another spelling of the
+  name does not find the old checkpoint and starts from now. Two schedules of one `Scheduler`
+  whose names differ only in whitespace or case are now refused as one name registered twice.
+
 - `Schedule::lock()` takes a `Yiisoft\Scheduler\Lock\LockInterface` rather than a
   `Yiisoft\Mutex\MutexInterface`, so a schedule can be locked without installing yiisoft/mutex.
   Wrap an existing mutex: `->lock(new MutexLock($mutex))`. `Schedule::getMutex()` is renamed to

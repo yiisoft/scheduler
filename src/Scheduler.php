@@ -16,6 +16,7 @@ use Yiisoft\Scheduler\Event\PreRunEvent;
 use Yiisoft\Scheduler\Exception\LockTimeoutException;
 use Yiisoft\Scheduler\Exception\LogicException;
 use Yiisoft\Scheduler\Exception\RuntimeException;
+use Yiisoft\Scheduler\Generator\ScheduleOwnership;
 use Yiisoft\Scheduler\Generator\TaskGenerator;
 use Yiisoft\Scheduler\Handler\TaskHandlerInterface;
 
@@ -103,17 +104,27 @@ final class Scheduler
     ) {
         $this->logger = $logger ?? new NullLogger();
 
+        /** @var array<string, string> $names Canonical name to the name as it was spelled. */
+        $names = [];
+
         foreach ($schedules as $schedule) {
             $name = $schedule->getName();
+            $canonical = ScheduleOwnership::canonical($name);
 
             // Schedules are addressed by name, in the checkpoint cache key as well, so two of
             // them sharing one would quietly discard a schedule and mix up their positions.
-            if (array_key_exists($name, $this->generators)) {
-                throw new LogicException(
-                    sprintf('A schedule named "%s" is already registered in the scheduler.', $name),
-                );
+            // Two spellings of one name share the owner record and those keys just the same.
+            if (array_key_exists($canonical, $names)) {
+                throw new LogicException($names[$canonical] === $name
+                    ? sprintf('A schedule named "%s" is already registered in the scheduler.', $name)
+                    : sprintf(
+                        'A schedule named "%s" is already registered in the scheduler as "%s".',
+                        $name,
+                        $names[$canonical],
+                    ));
             }
 
+            $names[$canonical] = $name;
             $this->generators[$name] = new TaskGenerator($schedule, $clock);
         }
     }

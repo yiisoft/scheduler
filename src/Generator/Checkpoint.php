@@ -15,6 +15,7 @@ use Yiisoft\Scheduler\TaskStatus;
 
 use function array_key_last;
 use function array_keys;
+use function array_values;
 use function count;
 use function hash;
 use function is_array;
@@ -65,11 +66,20 @@ final class Checkpoint
     /** @var list<string> Ids of the tasks whose records are read back. */
     private array $taskIds = [];
 
+    /**
+     * The name the keys are built from, as {@see ScheduleOwnership::canonical()} reads it: the
+     * same one the owner of the schedule is kept under, so the process that takes a schedule
+     * over reads the records of the one before it however either of them spelled the name.
+     */
+    private readonly string $canonicalName;
+
     public function __construct(
         private readonly string $scheduleName,
         private readonly ?CacheInterface $cache = null,
         private readonly ?LockInterface $lock = null,
-    ) {}
+    ) {
+        $this->canonicalName = ScheduleOwnership::canonical($scheduleName);
+    }
 
     /**
      * Acquires the schedule lock, if any. Returns false when another process holds it. The state
@@ -592,6 +602,11 @@ final class Checkpoint
         /** @var mixed $stored */
         $stored = $this->cache->get($this->taskKey($taskId));
 
+        if (null === $stored && $this->isSpelledOtherwise()) {
+            /** @var mixed $stored */
+            $stored = $this->cache->get($this->taskKeyAsSpelled($taskId));
+        }
+
         $before = $this->records[$taskId] ?? null;
 
         if (null === $stored) {
@@ -790,16 +805,35 @@ final class Checkpoint
         }
 
         $taskKeys = [];
+        /** @var array<string, string> $keysAsSpelled Key under the canonical name to the one under the name as spelled. */
+        $keysAsSpelled = [];
 
         foreach ($this->taskIds as $taskId) {
             $taskKeys[$this->taskKey($taskId)] = $taskId;
         }
 
+        // A checkpoint written before the keys were built from the canonical name sits under
+        // the name as it was spelled. Read only where nothing has been written under the
+        // canonical name yet, and never written: what is recorded from here on goes where every
+        // spelling reads it.
+        if ($this->isSpelledOtherwise()) {
+            $keysAsSpelled[$this->cacheKey()] = $this->cacheKeyAsSpelled();
+
+            foreach ($taskKeys as $key => $taskId) {
+                $keysAsSpelled[$key] = $this->taskKeyAsSpelled($taskId);
+            }
+        }
+
         $values = [];
+        $keys = [$this->cacheKey(), ...array_keys($taskKeys), ...array_values($keysAsSpelled)];
 
         /** @var mixed $value */
-        foreach ($this->cache->getMultiple([$this->cacheKey(), ...array_keys($taskKeys)]) as $key => $value) {
+        foreach ($this->cache->getMultiple($keys) as $key => $value) {
             $values[$key] = $value;
+        }
+
+        foreach ($keysAsSpelled as $key => $keyAsSpelled) {
+            $values[$key] ??= $values[$keyAsSpelled] ?? null;
         }
 
         $time = $this->readPosition($values[$this->cacheKey()] ?? null);
@@ -972,7 +1006,25 @@ final class Checkpoint
 
     private function cacheKey(): string
     {
+        return self::CACHE_KEY_PREFIX . $this->canonicalName;
+    }
+
+    /** Whether the name of the schedule is spelled any other way than its canonical name. */
+    private function isSpelledOtherwise(): bool
+    {
+        return $this->scheduleName !== $this->canonicalName;
+    }
+
+    /** Where the position was kept before the keys were built from the canonical name. */
+    private function cacheKeyAsSpelled(): string
+    {
         return self::CACHE_KEY_PREFIX . $this->scheduleName;
+    }
+
+    /** Where the record of a task was kept before the keys were built from the canonical name. */
+    private function taskKeyAsSpelled(string $taskId): string
+    {
+        return self::CACHE_KEY_PREFIX . hash('xxh3', $this->scheduleName) . '_' . hash('xxh3', $taskId);
     }
 
     /**
@@ -986,6 +1038,6 @@ final class Checkpoint
      */
     private function taskKey(string $taskId): string
     {
-        return self::CACHE_KEY_PREFIX . hash('xxh3', $this->scheduleName) . '_' . hash('xxh3', $taskId);
+        return self::CACHE_KEY_PREFIX . hash('xxh3', $this->canonicalName) . '_' . hash('xxh3', $taskId);
     }
 }

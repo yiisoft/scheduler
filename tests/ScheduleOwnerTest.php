@@ -10,6 +10,7 @@ use PHPUnit\Framework\TestCase;
 use RuntimeException;
 use Throwable;
 use Yiisoft\Scheduler\Clock\SystemClock;
+use Yiisoft\Scheduler\Exception\LogicException;
 use Yiisoft\Scheduler\Generator\Checkpoint;
 use Yiisoft\Scheduler\Generator\OwnershipStatus;
 use Yiisoft\Scheduler\Generator\ProcessOwner;
@@ -389,6 +390,84 @@ final class ScheduleOwnerTest extends TestCase
             $this->recordOf($cache, $after->getId())[0],
             'the replacement did not carry on from it',
         );
+    }
+
+    /**
+     * Two spellings of one name are one schedule to the owner record, and the checkpoint is
+     * found the same way: a replacement configured with another spelling carries on from the
+     * position and the records of the process before it rather than from nothing.
+     */
+    public function testAReplacementSpellingTheNameAnotherWayReadsTheSameCheckpoint(): void
+    {
+        $cache = new InMemoryCache();
+        $clock = new TestClock();
+        $task = RecurringTask::cron('* * * * *', static fn() => null);
+
+        $before = new Scheduler(
+            [(new Schedule('Reports'))->stateful($cache)->task($task)],
+            new CallableTaskHandler(),
+            $clock,
+        );
+        $before->tick();
+        $clock->advance('+1 minute');
+
+        $replacement = new Scheduler(
+            [(new Schedule(' reports '))->stateful($cache)->task($task)],
+            new CallableTaskHandler(),
+            $clock,
+        );
+
+        $this->assertSame(1, $replacement->tick(), 'the run due since the tick of the process before it');
+        $this->assertSame(0, $before->tick(), 'and recorded where that process reads it');
+    }
+
+    /**
+     * A checkpoint written before the name was read this way sits under the name as it was
+     * spelled. The process spelling it the same way finds it there, and writes what follows
+     * where every spelling reads it.
+     */
+    public function testACheckpointWrittenUnderTheNameAsItWasSpelledIsStillRead(): void
+    {
+        $cache = new InMemoryCache();
+        $clock = new TestClock();
+        $task = RecurringTask::cron('* * * * *', static fn() => null);
+        $ran = $clock->now()->modify('-1 minute');
+
+        $cache->set('yii_schedule_checkpoint_Reports', ['time' => $ran->format('U.u')]);
+        $cache->set(
+            'yii_schedule_checkpoint_' . hash('xxh3', 'Reports') . '_' . hash('xxh3', $task->getId()),
+            ['time' => $ran->format('U.u'), 'status' => TaskStatus::Done->value, 'owner' => null, 'at' => null],
+        );
+
+        $checkpoint = new Checkpoint('Reports', $cache);
+        $checkpoint->acquire([$task->getId()]);
+
+        $this->assertEquals($ran, $checkpoint->time());
+        $this->assertEquals($ran, $checkpoint->record($task->getId())[0] ?? null);
+
+        $checkpoint->write($task->getId(), $clock->now(), TaskStatus::Done);
+        $checkpoint->markTick($clock->now());
+        $checkpoint->release();
+
+        $respelled = new Checkpoint('reports', $cache);
+        $respelled->acquire([$task->getId()]);
+
+        $this->assertEquals($clock->now(), $respelled->time());
+        $this->assertEquals($clock->now(), $respelled->record($task->getId())[0] ?? null);
+
+        // What is written since is what is read, by the process that still spells it as before too.
+        $checkpoint->acquire([$task->getId()]);
+
+        $this->assertEquals($clock->now(), $checkpoint->time());
+        $this->assertEquals($clock->now(), $checkpoint->record($task->getId())[0] ?? null);
+    }
+
+    public function testTwoSpellingsOfOneNameAreNotTwoSchedulesOfOneScheduler(): void
+    {
+        $this->expectException(LogicException::class);
+        $this->expectExceptionMessage('A schedule named "reports " is already registered in the scheduler as "Reports".');
+
+        new Scheduler([new Schedule('Reports'), new Schedule('reports ')], new CallableTaskHandler(), new TestClock());
     }
 
     /**

@@ -437,6 +437,9 @@ keeps it for as long as it runs; a second process started against the same sched
 same state plans nothing at all and waits, rather than taking every other tick. The schedule is
 found by its name with the differences a retyped name picks up taken out, so `reports`,
 `Reports` and ` reports ` are one schedule rather than three owners of one set of records.
+The checkpoint is kept under that same name, so a process that takes the schedule over reads
+the position and the runs of the one before it whichever of those spellings either was given.
+One `Scheduler` does not take two schedules whose names differ only that way.
 
 A process that stops hands the schedule back, which includes a `schedule:run` that ends when
 its tick is over. One that is killed leaves the record behind, and what the next process does
