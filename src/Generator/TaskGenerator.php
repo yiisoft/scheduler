@@ -49,6 +49,8 @@ final class TaskGenerator
     private bool $fenced = false;
     /** @var array<string, int> Task id to insertion index, ordering the runs of a shared due time. */
     private array $indices = [];
+    /** @var array<string, string> Task id to the description of the task, for the revision. */
+    private array $descriptions = [];
 
     public function __construct(
         private readonly Schedule $schedule,
@@ -269,7 +271,7 @@ final class TaskGenerator
             return false;
         }
 
-        $revision = ScheduleOwnership::revisionOf($this->scheduleRevisionIds());
+        $revision = $this->scheduleRevision();
         $replaceAfter = $this->schedule->getReplaceOwnerAfter();
 
         $status = $this->owned
@@ -283,14 +285,38 @@ final class TaskGenerator
     }
 
     /**
-     * The tasks the schedule has, in the order they were added. What the owner took the
-     * schedule on with, which is not the per-tick revision the checkpoint counts.
+     * What the owner takes the schedule on with, which is not the per-tick revision the
+     * checkpoint counts.
      *
-     * @return list<string>
+     * The revision the application gave the schedule, where it gave one. Otherwise the tasks
+     * in the order they were added, each as its identifier and its description, and the
+     * policies of the schedule that decide which runs are handed out and to whom. The
+     * identifiers alone would not do: a task named with `withId()` keeps its identifier when
+     * its trigger or the task to run changes, and a policy changes none of them.
      */
-    private function scheduleRevisionIds(): array
+    private function scheduleRevision(): string
     {
-        return array_map(static fn(RecurringTask $task): string => $task->getId(), $this->schedule->tasks());
+        $revision = $this->schedule->getRevision();
+
+        if (null !== $revision) {
+            return ScheduleOwnership::revisionOf(['revision', $revision]);
+        }
+
+        $parts = [
+            'tasks',
+            $this->schedule->shouldProcessOnlyLastMissedRun() ? 'only-last-missed-run' : 'every-missed-run',
+            $this->schedule->getReclaimAfter()->format('P%yY%mM%dDT%hH%iM%sS'),
+            $this->schedule->getReplaceOwnerAfter()->format('P%yY%mM%dDT%hH%iM%sS'),
+        ];
+
+        foreach ($this->schedule->tasks() as $task) {
+            $id = $task->getId();
+            $parts[] = $id;
+            // A task cannot be replaced under its identifier in a schedule, only added.
+            $parts[] = $this->descriptions[$id] ??= $task->getDescription();
+        }
+
+        return ScheduleOwnership::revisionOf($parts);
     }
 
     /**

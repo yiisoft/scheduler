@@ -11,6 +11,7 @@ use Yiisoft\Scheduler\Exception\LockTimeoutException;
 use Yiisoft\Scheduler\Exception\RuntimeException;
 use Yiisoft\Scheduler\Lock\LockInterface;
 
+use function array_map;
 use function hash;
 use function implode;
 use function intdiv;
@@ -19,6 +20,7 @@ use function is_array;
 use function is_string;
 use function preg_replace;
 use function sprintf;
+use function strlen;
 use function strtolower;
 use function trim;
 
@@ -31,8 +33,9 @@ use function trim;
  *
  * Ownership is kept per schedule, found by the name with the differences a retyped name picks
  * up taken out, so two spellings of one name are one schedule rather than two owners of the
- * same records. The tasks the owner took it on with are kept beside it as a revision: a process
- * whose tasks have changed under it is fenced, because what it planned was worked out from a
+ * same records. What the owner took it on with is kept beside it as a revision, which is the
+ * one the application gave the schedule or else its tasks and policies: a process whose
+ * revision has changed under it is fenced, because what it planned was worked out from a
  * schedule that is no longer the one the records belong to.
  *
  * An owner that stops releases it. One that is killed leaves the record behind, and the next
@@ -251,15 +254,20 @@ final class ScheduleOwnership
     }
 
     /**
-     * What the tasks of a schedule are, as one string. Their identifiers in the order they were
-     * added: an identifier already carries what a task runs and when, so two schedules of the
-     * same tasks read the same and one that gained, lost or redefined a task does not.
+     * What a schedule is taken on with, as one string: the parts in the order they were given,
+     * so two schedules of the same parts read the same and one that gained, lost or changed a
+     * part does not. Which parts those are is {@see TaskGenerator}'s to say.
      *
-     * @param list<string> $taskIds
+     * @param list<string> $parts
      */
-    public static function revisionOf(array $taskIds): string
+    public static function revisionOf(array $parts): string
     {
-        return hash('xxh3', implode("\n", $taskIds));
+        // Each part with its length before it, so that a part holding a line break cannot read
+        // as the end of one part and the start of the next.
+        return hash('xxh3', implode("\n", array_map(
+            static fn(string $part): string => strlen($part) . ':' . $part,
+            $parts,
+        )));
     }
 
     /**

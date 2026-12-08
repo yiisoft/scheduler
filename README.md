@@ -481,10 +481,22 @@ not wait for the processes holding them either. A claim is offered again once it
 proved gone or its reclaim window has run out, so the first tick the replacement plans picks up
 what the process before it left behind.
 
-A process is also fenced when the tasks of its schedule change under it, whether its own
-schedule gained or lost a task or another process took the schedule over with tasks of its own.
-It plans nothing more, and `schedule:work` ends its loop rather than carrying on with runs it
-worked out from a schedule the records no longer belong to.
+A process takes a schedule on under one revision and is fenced when that changes under it,
+whether its own schedule gained a task or another process took the schedule over with a
+revision of its own. It plans nothing more, and `schedule:work` ends its loop rather than
+carrying on with runs it worked out from a schedule the records no longer belong to.
+
+The revision is worked out from the tasks, each as its identifier, its trigger and the task it
+runs, and from `processOnlyLastMissedRun()`, `reclaimAfter()` and `replaceOwnerAfter()`. So a
+task named with `withId()` that was given another trigger is another revision, although its
+identifier and its checkpoint record stay where they were. What is behind a task cannot be
+seen from there: the body of a closure or the code of a command can change and the revision
+stays the same. An application that can name what it was built from says so instead, and that
+name is then the whole revision:
+
+```php
+$schedule->revision($release); // a release, a commit, the hash of a configuration file
+```
 
 ## Documentation
 

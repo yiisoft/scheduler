@@ -29,6 +29,7 @@ final class Schedule
     private bool $onlyLastMissedRun = false;
     private ?DateInterval $reclaimAfter = null;
     private ?DateInterval $replaceOwnerAfter = null;
+    private ?string $revision = null;
     /** @var list<callable(TaskContext, RecurringTask): void> */
     private array $beforeListeners = [];
     /** @var list<callable(TaskContext, RecurringTask, mixed): void> */
@@ -170,6 +171,33 @@ final class Schedule
     public function getReplaceOwnerAfter(): DateInterval
     {
         return $this->replaceOwnerAfter ??= new DateInterval('P1D');
+    }
+
+    /**
+     * Names the revision of the application this schedule was built from: a release, a commit,
+     * the hash of a configuration file.
+     *
+     * A process plans a schedule under one revision, and is fenced once the record of the
+     * schedule holds another. Left unset, the revision is worked out from the tasks, as their
+     * identifiers together with the trigger and the task to run of each, and from
+     * {@see processOnlyLastMissedRun()}, {@see reclaimAfter()} and {@see replaceOwnerAfter()}.
+     * That cannot see what is behind a task: the body of a closure, the code of a command.
+     * Set, it stands for all of it and nothing is worked out.
+     */
+    public function revision(string $revision): static
+    {
+        if ('' === $revision) {
+            throw new Exception\LogicException('The schedule revision must not be empty.');
+        }
+
+        $this->revision = $revision;
+
+        return $this;
+    }
+
+    public function getRevision(): ?string
+    {
+        return $this->revision;
     }
 
     /**

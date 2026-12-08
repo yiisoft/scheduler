@@ -471,6 +471,111 @@ final class ScheduleOwnerTest extends TestCase
     }
 
     /**
+     * A task named with withId() keeps its identifier through a change of what it runs or
+     * when, so the identifiers alone would read two different schedules as one.
+     *
+     * @dataProvider schedulesThatDifferBehindTheSameIdentifiers
+     *
+     * @param callable(Schedule): Schedule $before
+     * @param callable(Schedule): Schedule $after
+     */
+    public function testAPlannerIsFencedByAChangeTheIdentifiersDoNotShow(callable $before, callable $after): void
+    {
+        $cache = new InMemoryCache();
+        $clock = new TestClock();
+
+        $planner = new TaskGenerator($before((new Schedule())->stateful($cache)), $clock);
+        $this->drain($planner);
+
+        // The planner that replaces it in a process that outlived the first.
+        $replacement = new TaskGenerator($after((new Schedule())->stateful($cache)), $clock);
+        $this->drain($replacement);
+
+        $clock->advance('+1 minute');
+
+        $this->assertSame([], $this->drain($planner));
+        $this->assertTrue($planner->isFenced());
+        $this->assertFalse($replacement->isFenced());
+    }
+
+    /**
+     * @return iterable<string, array{callable(Schedule): Schedule, callable(Schedule): Schedule}>
+     */
+    public static function schedulesThatDifferBehindTheSameIdentifiers(): iterable
+    {
+        $work = static fn() => null;
+
+        yield 'another trigger' => [
+            static fn(Schedule $schedule) => $schedule->task(RecurringTask::cron('* * * * *', $work)->withId('report')),
+            static fn(Schedule $schedule) => $schedule->task(RecurringTask::cron('*/5 * * * *', $work)->withId('report')),
+        ];
+
+        yield 'another executable' => [
+            static fn(Schedule $schedule) => $schedule->task(RecurringTask::cron('* * * * *', 'report:daily')->withId('report')),
+            static fn(Schedule $schedule) => $schedule->task(RecurringTask::cron('* * * * *', 'report:weekly')->withId('report')),
+        ];
+
+        yield 'another policy for missed runs' => [
+            static fn(Schedule $schedule) => $schedule->task(RecurringTask::cron('* * * * *', $work)),
+            static fn(Schedule $schedule) => $schedule->task(RecurringTask::cron('* * * * *', $work))->processOnlyLastMissedRun(),
+        ];
+
+        yield 'another reclaim window' => [
+            static fn(Schedule $schedule) => $schedule->task(RecurringTask::cron('* * * * *', $work)),
+            static fn(Schedule $schedule) => $schedule->task(RecurringTask::cron('* * * * *', $work))->reclaimAfter(60),
+        ];
+
+        yield 'another revision of the application' => [
+            static fn(Schedule $schedule) => $schedule->task(RecurringTask::cron('* * * * *', $work))->revision('v1'),
+            static fn(Schedule $schedule) => $schedule->task(RecurringTask::cron('* * * * *', $work))->revision('v2'),
+        ];
+    }
+
+    /**
+     * A revision the application gave is the whole of what the schedule is taken on with: the
+     * application has said that what it runs is the same.
+     */
+    public function testARevisionOfTheApplicationStandsForItsTasks(): void
+    {
+        $cache = new InMemoryCache();
+        $clock = new TestClock();
+        $work = static fn() => null;
+
+        $planner = new TaskGenerator(
+            (new Schedule())->stateful($cache)->revision('v1')->task(RecurringTask::cron('* * * * *', $work)),
+            $clock,
+        );
+        $this->drain($planner);
+
+        $other = new TaskGenerator(
+            (new Schedule())->stateful($cache)->revision('v1')->task(RecurringTask::cron('*/5 * * * *', $work)),
+            $clock,
+        );
+        $this->drain($other);
+
+        $clock->advance('+1 minute');
+        $this->drain($planner);
+
+        $this->assertFalse($planner->isFenced());
+    }
+
+    public function testAScheduleHasNoRevisionUntilItIsGivenOne(): void
+    {
+        $schedule = new Schedule();
+
+        $this->assertNull($schedule->getRevision());
+        $this->assertSame('2026-12-08.1', $schedule->revision('2026-12-08.1')->getRevision());
+    }
+
+    public function testAnEmptyRevisionIsRefused(): void
+    {
+        $this->expectException(LogicException::class);
+        $this->expectExceptionMessage('The schedule revision must not be empty.');
+
+        (new Schedule())->revision('');
+    }
+
+    /**
      * The record of one task, as the checkpoint reads it back.
      *
      * @return array{DateTimeImmutable, TaskStatus, string|null, DateTimeImmutable|null, array<string, array{string, DateTimeImmutable}>}
