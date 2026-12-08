@@ -22,9 +22,10 @@ use const PHP_BINARY;
  * A PHP script to run in a process of its own.
  *
  * The binary is the one running the scheduler unless another is named, so a console entry point
- * started this way is the same PHP as the one that planned it, with the same extensions and the
- * same configuration. The script and its arguments are passed through as written, exactly as
- * {@see ProcessCommand} passes them: this is a PHP process, not a shell command line.
+ * started this way is the same PHP as the one that planned it. The binary is all that is taken
+ * from the scheduler: the options it was itself started with are not passed on, and the ones
+ * the script needs are given here. The script and its arguments are passed through as written,
+ * exactly as {@see ProcessCommand} passes them: this is a PHP process, not a shell command line.
  */
 final class PhpCommand implements CommandInterface
 {

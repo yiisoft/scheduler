@@ -145,10 +145,25 @@ Three things follow from a command being matched by its exact class:
 
 A `ProcessCommand` is given to the operating system as a program and a list of arguments, with
 no shell between the two. An argument holding a space, a quote, a `$` or a `;` reaches the
-program as one argument with those characters in it, and starts nothing else. A `PhpCommand` is
-the same thing with the PHP binary in front of the script: by default the binary running the
-scheduler, so the script runs under the PHP that planned it rather than whichever `php` a
-`PATH` resolves to.
+program as one argument with those characters in it, and starts nothing else. On Windows a
+program is started with one command line rather than a list, so each argument is quoted the way
+the Microsoft C runtime reads a command line back. A program that parses its command line by
+other rules, `cmd.exe` and the batch files it runs among them, may read an argument differently
+from how it was written.
+
+A `PhpCommand` is the same thing with the PHP binary in front of the script. By default that is
+the binary running the scheduler, `PHP_BINARY` of the process that runs the command, rather
+than whichever `php` a `PATH` resolves to. The binary is all that is taken from the scheduler:
+the options the scheduler itself was started with, a `-d memory_limit=-1` or a `-c` among them,
+are not passed on, and the script runs under the configuration that binary reads when started
+without them. What the script needs is set on the command, in `options`:
+
+```php
+new PhpCommand('bin/console', ['app:report'], options: ['-d', 'memory_limit=1G', '-c', '/etc/php/cron.ini']);
+```
+
+`options` takes `-c`, `-d`, `-n` and `-z`, or the same by their long names. Anything else is
+refused: PHP started with `-v` or `-l` exits with zero without running the script.
 
 A program is a process of the operating system's rather than a child the scheduler keeps track
 of. `schedule:work` shutting down signals the task processes it forked, and not the programs
@@ -159,6 +174,14 @@ Give one to a task when it can be left to finish.
 resolved by the container the executor was built with, which is the container of the process
 doing the work: a task declared in a configuration file can then use the services of the
 process that runs it, which a closure written in that file cannot.
+
+The service is asked for as the command is run, not as it is declared. In the forked mode of
+`schedule:work` that is still not a fresh container: the child is a copy of the parent, and the
+bundled configuration gives the executor the container the parent was built from. A service
+that container had already built before the fork is the one answered with, carrying whatever
+connections or other resources it took in the parent. A child does not build an application of
+its own, so a service called this way should acquire such resources when it is called rather
+than when it is constructed.
 
 ## Building the expression
 
