@@ -8,6 +8,7 @@ use PHPUnit\Framework\Attributes\RequiresPhpExtension;
 use Yiisoft\Db\Sqlite\Connection;
 use Yiisoft\Db\Sqlite\Driver;
 use Yiisoft\Scheduler\Ledger\DbLedger;
+use Yiisoft\Scheduler\Ledger\ExecutionAuthority;
 use Yiisoft\Scheduler\Ledger\ExecutionIdentity;
 use Yiisoft\Scheduler\Ledger\ExecutionOutcome;
 use Yiisoft\Scheduler\Ledger\LaunchFact;
@@ -16,11 +17,20 @@ use Yiisoft\Scheduler\Ledger\LedgerQueryInterface;
 use Yiisoft\Scheduler\Ledger\ProcessObservation;
 use Yiisoft\Scheduler\Ledger\TransitionStatus;
 
+use function file_get_contents;
+use function file_put_contents;
+use function getmypid;
+use function pcntl_fork;
+use function pcntl_waitpid;
+use function posix_kill;
+use function sprintf;
 use function str_repeat;
 use function str_replace;
 use function sys_get_temp_dir;
 use function tempnam;
 use function unlink;
+
+use const SIGKILL;
 
 /**
  * The default adapter against the same contract, on the database it is the default for.
@@ -248,12 +258,83 @@ final class DbLedgerTest extends LedgerContractTestCase
         );
     }
 
+    #[RequiresPhpExtension('pcntl')]
+    public function testAnOutcomeAndAReleaseOfOneExecutionAtOnceBothLand(): void
+    {
+        $ledger = $this->ledger();
+        $identities = [];
+
+        for ($minute = 1; $minute <= 150; ++$minute) {
+            $identity = $this->identity(occurrence: $this->at(sprintf('+%d minutes', $minute)));
+            $record = $ledger->admit($identity, 'rev-1', $this->at(), $this->at('+1 day'));
+            $ledger->claim($identity, $record->authority, $this->at());
+            $ledger->recordLaunch($identity, $record->authority, LaunchFact::Started, $this->process(), $this->at());
+            $identities[] = $identity;
+        }
+
+        // The worker reports what the work came to while the planner gives its process up,
+        // each over a connection of its own, as two processes do.
+        $refusals = (string) tempnam(sys_get_temp_dir(), 'scheduler-refusals-');
+        $child = pcntl_fork();
+
+        if (0 === $child) {
+            $outcomes = $this->patient();
+            $refused = 0;
+
+            foreach ($identities as $identity) {
+                $result = $outcomes->recordOutcome(
+                    $identity,
+                    ExecutionAuthority::forAttempt($identity, 1),
+                    ExecutionOutcome::Done,
+                    $this->at(),
+                );
+                $refused += $result->isAccepted() ? 0 : 1;
+            }
+
+            file_put_contents($refusals, (string) $refused);
+            // Without PHP's shutdown, which would run this test's teardown a second time.
+            posix_kill((int) getmypid(), SIGKILL);
+        }
+
+        $releases = $this->patient();
+        $refused = 0;
+
+        foreach ($identities as $identity) {
+            $result = $releases->releaseProcess(
+                $identity,
+                ExecutionAuthority::forAttempt($identity, 1),
+                new ProcessObservation(0),
+                $this->at(),
+            );
+            $refused += $result->isAccepted() ? 0 : 1;
+        }
+
+        pcntl_waitpid((int) $child, $status);
+
+        $this->assertSame(0, $refused, 'no release was turned away');
+        $this->assertSame('0', file_get_contents($refusals), 'no outcome was turned away');
+        $this->assertSame([], $ledger->unresolved('default', 10), 'and every row left the backlog');
+
+        unlink($refusals);
+    }
+
     protected function ledger(): LedgerCommandInterface&LedgerQueryInterface
     {
         $ledger = $this->open();
         $ledger->createTable();
 
         return $ledger;
+    }
+
+    /**
+     * A ledger over a connection that waits for the other writer rather than failing at once.
+     */
+    private function patient(): DbLedger
+    {
+        $connection = $this->connection();
+        $connection->createCommand('PRAGMA busy_timeout = 30000')->execute();
+
+        return new DbLedger($connection);
     }
 
     private function open(): DbLedger
