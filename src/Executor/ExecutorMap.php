@@ -24,6 +24,9 @@ use function sprintf;
  * never inherits work it was not written for, and a command class nobody registered is an
  * error rather than a guess. What runs a task is therefore decided by this map alone, and
  * reading it is reading the dispatch.
+ *
+ * A class is registered under the name PHP gives for it, however the name was written: an
+ * alias, or the name in another case, registers the class it names.
  */
 final class ExecutorMap
 {
@@ -34,9 +37,14 @@ final class ExecutorMap
 
     /**
      * @param array<array-key, mixed> $executors Each command class and what runs its commands.
+     *
+     * @throws LogicException When two of the names are the same class written differently, by
+     * an alias or in another case: which of the two executors was meant cannot be told.
      */
     public function __construct(array $executors = [])
     {
+        $registered = [];
+
         foreach ($executors as $class => $executor) {
             if (!is_string($class) || !is_a($class, CommandInterface::class, true)) {
                 throw new LogicException(
@@ -59,7 +67,9 @@ final class ExecutorMap
                 );
             }
 
-            if ((new ReflectionClass($class))->isAbstract()) {
+            $reflection = new ReflectionClass($class);
+
+            if ($reflection->isAbstract()) {
                 throw new LogicException(
                     sprintf(
                         'An executor is registered for the class of the commands it runs, and "%s" is not a class commands are of.',
@@ -67,10 +77,21 @@ final class ExecutorMap
                     ),
                 );
             }
+
+            // The name PHP gives for an object of the class, which is the one a command is
+            // looked up by: the name written here may be an alias of it or differ in case.
+            $name = $reflection->getName();
+
+            if (isset($registered[$name])) {
+                throw new LogicException(
+                    sprintf('"%s" names "%s", which already has an executor in the same registrations.', $class, $name),
+                );
+            }
+
+            $registered[$name] = $executor;
         }
 
-        /** @var array<class-string<CommandInterface>, ExecutorInterface> $executors */
-        $this->executors = $executors;
+        $this->executors = $registered;
     }
 
     /**
@@ -114,7 +135,8 @@ final class ExecutorMap
     }
 
     /**
-     * The same map with these registrations added, replacing the ones for the same classes.
+     * The same map with these registrations added, replacing the ones for the same classes,
+     * whichever way the name of a class is written on either side.
      *
      * @param array<array-key, mixed> $executors
      */

@@ -22,6 +22,12 @@ use Yiisoft\Scheduler\Tests\Support\SpecialCountingCommand;
 use Yiisoft\Scheduler\Trigger\CronExpressionTrigger;
 use DateTimeImmutable;
 
+use function array_keys;
+use function class_alias;
+use function class_exists;
+use function strtolower;
+use function strtoupper;
+
 /**
  * Which executor a command goes to, and what happens to one that goes nowhere.
  */
@@ -82,6 +88,55 @@ final class ExecutorMapTest extends TestCase
         $map = ExecutorMap::standard()->with([ProcessCommand::class => $executor]);
 
         $this->assertSame($executor, $map->for(new ProcessCommand('php')));
+    }
+
+    public function testAClassRegisteredUnderAnotherSpellingOfItsNameIsStillFound(): void
+    {
+        $executor = $this->counting();
+
+        $this->assertSame(
+            $executor,
+            (new ExecutorMap([strtolower(CountingCommand::class) => $executor]))->for(new CountingCommand()),
+        );
+        $this->assertSame(
+            [CountingCommand::class],
+            array_keys((new ExecutorMap([strtolower(CountingCommand::class) => $executor]))->all()),
+        );
+    }
+
+    public function testAClassRegisteredUnderAnAliasIsStillFound(): void
+    {
+        $alias = CountingCommand::class . 'Alias';
+
+        if (!class_exists($alias, false)) {
+            class_alias(CountingCommand::class, $alias);
+        }
+
+        $executor = $this->counting();
+
+        $this->assertSame($executor, (new ExecutorMap([$alias => $executor]))->for(new CountingCommand()));
+    }
+
+    public function testARegistrationUnderAnotherSpellingReplacesTheOneItShares(): void
+    {
+        $executor = $this->counting();
+        $map = ExecutorMap::standard()->with([strtoupper(ProcessCommand::class) => $executor]);
+
+        $this->assertSame($executor, $map->for(new ProcessCommand('php')));
+        $this->assertCount(3, $map->all());
+    }
+
+    public function testOneClassRegisteredUnderTwoNamesIsRefused(): void
+    {
+        $this->expectException(LogicException::class);
+        $this->expectExceptionMessage(
+            '"' . strtolower(CountingCommand::class) . '" names "' . CountingCommand::class . '", which already has an executor',
+        );
+
+        new ExecutorMap([
+            CountingCommand::class => $this->counting(),
+            strtolower(CountingCommand::class) => $this->counting(),
+        ]);
     }
 
     public function testOnlyACommandClassCanBeRegistered(): void
