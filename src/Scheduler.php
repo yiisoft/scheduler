@@ -975,6 +975,7 @@ final class Scheduler
         TaskContext $context,
         ?ExecutionAuthority $authority,
         TaskStatus $status,
+        int $pid,
         ?ProcessObservation $observation,
     ): void {
         if (null === $authority) {
@@ -983,7 +984,7 @@ final class Scheduler
 
         $schedule = $this->generators[$context->scheduleName]->getSchedule();
         $release = (new ExecutionOwnership($schedule))
-            ->finished($context, $authority, $status, $observation, $this->clock->now());
+            ->finished($context, $authority, $status, $pid, $observation, $this->clock->now());
 
         if (null !== $release && $release->isAccepted()) {
             $this->gaveBack($context);
@@ -1390,7 +1391,7 @@ final class Scheduler
 
         if (pcntl_wifexited($status) && 0 === pcntl_wexitstatus($status)) {
             try {
-                $this->finish($context, $authority, TaskStatus::Done, $observation);
+                $this->finish($context, $authority, TaskStatus::Done, $pid, $observation);
                 $this->resolve($context, TaskStatus::Done, $pid);
             } catch (Throwable $error) {
                 $failure = $this->firstFailure($failure, $error);
@@ -1414,7 +1415,7 @@ final class Scheduler
         }
 
         try {
-            $this->finish($context, $authority, TaskStatus::Failed, $observation);
+            $this->finish($context, $authority, TaskStatus::Failed, $pid, $observation);
             $this->resolve($context, TaskStatus::Failed, $pid);
         } catch (Throwable $error) {
             $failure = $error;
@@ -1515,6 +1516,7 @@ final class Scheduler
                 $context,
                 $authority,
                 $taskStatus,
+                $pid,
                 new ProcessObservation(
                     exitCode: self::exitCodeOf($status),
                     signal: self::signalOf($status),

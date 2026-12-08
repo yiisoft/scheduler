@@ -103,7 +103,7 @@ final class ExecutionOwnership
             self::identityOf($context),
             $authority,
             LaunchFact::Started,
-            new LaunchDescription(self::host(), $pid),
+            self::processOf($pid),
             $at,
         );
     }
@@ -137,6 +137,7 @@ final class ExecutionOwnership
         TaskContext $context,
         ExecutionAuthority $authority,
         TaskStatus $status,
+        int $pid,
         ?ProcessObservation $observation,
         DateTimeImmutable $at,
     ): ?TransitionResult {
@@ -149,7 +150,7 @@ final class ExecutionOwnership
         $identity = self::identityOf($context);
         $ledger->recordOutcome($identity, $authority, self::outcomeOf($status), $at);
 
-        return $ledger->releaseProcess($identity, $authority, $observation, $at);
+        return $ledger->releaseProcess($identity, $authority, self::processOf($pid), $observation, $at);
     }
 
     /**
@@ -189,6 +190,14 @@ final class ExecutionOwnership
             TaskStatus::Cancelled => ExecutionOutcome::Cancelled,
             default => ExecutionOutcome::Failed,
         };
+    }
+
+    /**
+     * The process as the record describes it: the release names the one the launch recorded.
+     */
+    private static function processOf(int $pid): LaunchDescription
+    {
+        return new LaunchDescription(self::host(), $pid);
     }
 
     private static function host(): string

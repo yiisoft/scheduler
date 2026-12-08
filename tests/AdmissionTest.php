@@ -172,7 +172,13 @@ final class AdmissionTest extends TestCase
 
         // The occurrence was never acknowledged, so it is still the schedule's to offer. The
         // capacity comes back when the execution gives its process up, and not before.
-        $ledger->releaseProcess($occupant, ExecutionAuthority::forAttempt($occupant, 1), null, $clock->now());
+        $ledger->releaseProcess(
+            $occupant,
+            ExecutionAuthority::forAttempt($occupant, 1),
+            new LaunchDescription('elsewhere', 4242),
+            null,
+            $clock->now(),
+        );
 
         $scheduler->tick(true);
 
@@ -284,7 +290,8 @@ final class AdmissionTest extends TestCase
 
         // Still the schedule's to offer: with the others gone, it is started.
         foreach ($ledger->holdingProcess('default', 1_000) as $held) {
-            $ledger->releaseProcess($held->identity, $held->authority, null, $clock->now());
+            $this->assertNotNull($held->process);
+            $ledger->releaseProcess($held->identity, $held->authority, $held->process, null, $clock->now());
         }
 
         $scheduler->tick(true);

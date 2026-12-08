@@ -162,7 +162,7 @@ abstract class LedgerContractTestCase extends TestCase
         $ledger->claim($released, $record->authority, $this->at());
         $ledger->recordLaunch($released, $record->authority, LaunchFact::Started, $this->process(), $this->at());
         $ledger->recordOutcome($released, $record->authority, ExecutionOutcome::Done, $this->at());
-        $ledger->releaseProcess($released, $record->authority, new ProcessObservation(0), $this->at());
+        $ledger->releaseProcess($released, $record->authority, $this->process(), new ProcessObservation(0), $this->at());
 
         $found = [];
 

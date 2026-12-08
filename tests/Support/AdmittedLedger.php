@@ -99,10 +99,11 @@ final class AdmittedLedger implements LedgerCommandInterface, LedgerQueryInterfa
     public function releaseProcess(
         ExecutionIdentity $identity,
         ExecutionAuthority $authority,
+        LaunchDescription $process,
         ?ProcessObservation $observation,
         DateTimeImmutable $at,
     ): TransitionResult {
-        return $this->ledger->releaseProcess($identity, $authority, $observation, $at);
+        return $this->ledger->releaseProcess($identity, $authority, $process, $observation, $at);
     }
 
     public function reauthorize(ExecutionIdentity $identity, ExecutionAuthority $authority, DateTimeImmutable $at): TransitionResult
