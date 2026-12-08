@@ -185,8 +185,9 @@ final class Checkpoint
         }
 
         // Resolving an earlier run of a catch-up must not move the task's position behind a
-        // later run that has already been recorded.
-        if (null !== $previous && $previous[0] > $time && !$claimed) {
+        // later run that has already been recorded, and neither must claiming one again: the
+        // claim is kept with the others, and the record stays that of the later run.
+        if (null !== $previous && $previous[0] > $time) {
             $time = $previous[0];
 
             if (isset($claims[self::runKey($time)])) {

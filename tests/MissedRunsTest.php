@@ -347,6 +347,57 @@ final class MissedRunsTest extends TestCase
         $this->assertSame(1, $ran, 'the run was not due yet when the task was found behind');
     }
 
+    public function testAClaimedRunHandedOutAgainLeavesTheRunsSkippedAfterItSkipped(): void
+    {
+        $clock = new TestClock();
+        $cache = new InMemoryCache();
+        $ran = 0;
+
+        $skip = RecurringTask::cron('* * * * *', static function () use (&$ran): void {
+            ++$ran;
+        })->withId('skip')->withMissedRuns(MissedRuns::Skip);
+        $other = RecurringTask::cron('*/2 * * * *', static function (): void {})->withId('other');
+
+        $schedule = (new Schedule())->stateful($cache)->reclaimAfter(150)->task($skip, $other);
+        $handler = new CallableTaskHandler();
+
+        (new Scheduler([$schedule], $handler, $clock))->tick();
+        $clock->advance('+1 minute');
+
+        // A process takes the run that is due and ends without saying what became of it.
+        $generator = new TaskGenerator($schedule, $clock);
+
+        foreach ($generator->getTasks() as $_) {
+            break;
+        }
+
+        unset($generator);
+        $clock->advance('+2 minutes');
+
+        // Two more runs of the task are due. A process records the first as skipped and ends
+        // at the run of the other task behind it, with the claim of the first process still
+        // inside its reclaim window.
+        $generator = new TaskGenerator($schedule, $clock);
+
+        foreach ($generator->getTasks() as $_) {
+            break;
+        }
+
+        unset($generator);
+
+        // The window runs out, and the claimed run is handed out again ahead of the one run
+        // of the task still due.
+        $clock->advance('+30 seconds');
+        (new Scheduler([$schedule], $handler, $clock))->tick();
+
+        $this->assertSame(1, $ran, 'the claimed run comes back; the run left of the missed ones is skipped with them');
+
+        $clock->advance('+30 seconds');
+        (new Scheduler([$schedule], $handler, $clock))->tick();
+
+        $this->assertSame(2, $ran, 'the task resumes after the runs it skipped');
+    }
+
     public function testARecoveredRunIsNotCountedAgainstTheLimit(): void
     {
         $clock = new TestClock();
