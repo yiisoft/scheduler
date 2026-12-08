@@ -15,7 +15,10 @@ use Yiisoft\Scheduler\Executor\PhpExecutor;
 use Yiisoft\Scheduler\Executor\ProcessCommand;
 use Yiisoft\Scheduler\Executor\ProcessExecutor;
 use Yiisoft\Scheduler\TaskContext;
+use Yiisoft\Scheduler\Tests\Support\AbstractCommand;
+use Yiisoft\Scheduler\Tests\Support\CountingCommand;
 use Yiisoft\Scheduler\Tests\Support\CountingExecutor;
+use Yiisoft\Scheduler\Tests\Support\SpecialCountingCommand;
 use Yiisoft\Scheduler\Trigger\CronExpressionTrigger;
 use DateTimeImmutable;
 
@@ -106,23 +109,5 @@ final class ExecutorMapTest extends TestCase
     private function context(): TaskContext
     {
         return new TaskContext('default', 'task', new CronExpressionTrigger('* * * * *'), new DateTimeImmutable(), null);
-    }
-}
-
-abstract class AbstractCommand implements CommandInterface {}
-
-class CountingCommand implements CommandInterface
-{
-    public function __toString(): string
-    {
-        return 'counting()';
-    }
-}
-
-final class SpecialCountingCommand extends CountingCommand
-{
-    public function __toString(): string
-    {
-        return 'counting(special)';
     }
 }
