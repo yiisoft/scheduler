@@ -170,7 +170,7 @@ final class CommandTest extends TestCase
     {
         $command = new ProcessCommand('/usr/bin/report', ['--now'], ['TZ' => 'UTC'], '/srv/app');
 
-        $this->assertSame("process('/usr/bin/report' '--now', TZ='UTC', in '/srv/app')", (string) $command);
+        $this->assertSame("process('/usr/bin/report' '--now', environment('TZ'='UTC'), in '/srv/app')", (string) $command);
     }
 
     public function testACallableCommandSaysWhereItWasDeclared(): void
@@ -213,6 +213,28 @@ final class CommandTest extends TestCase
         $this->assertNotSame(
             (string) new PhpCommand('report.php', [], null, ['-d', 'memory_limit=1G']),
             (string) new PhpCommand('report.php', [], null, ['-d memory_limit=1G']),
+        );
+    }
+
+    public function testAPhpCommandSaysItsOptionsAndItsEnvironmentEachInAFieldOfItsOwn(): void
+    {
+        $command = new PhpCommand('report.php', ['--now'], '/usr/bin/php', ['-d', 'memory_limit=1G'], ['TZ' => 'UTC', 'LANG' => 'C'], '/srv/app');
+
+        $this->assertSame(
+            "php('report.php' '--now', binary '/usr/bin/php', options('-d' 'memory_limit=1G'), environment('LANG'='C', 'TZ'='UTC'), in '/srv/app')",
+            (string) $command,
+        );
+    }
+
+    public function testAnEnvironmentVariableNamedLikeAnOptionIsNotThatOption(): void
+    {
+        $option = new PhpCommand('report.php', [], null, ['-dfoo'], ['A' => 'b']);
+        $variable = new PhpCommand('report.php', [], null, [], ["option '-dfoo', A" => 'b']);
+
+        $this->assertNotSame((string) $option, (string) $variable);
+        $this->assertNotSame(
+            RecurringTask::cron('@daily', $option)->getId(),
+            RecurringTask::cron('@daily', $variable)->getId(),
         );
     }
 

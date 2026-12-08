@@ -105,8 +105,8 @@ final class ProcessCommand implements CommandInterface
 
         $description = sprintf('process(%s', implode(' ', $parts));
 
-        foreach (self::describeEnvironment($this->environment) as $variable) {
-            $description .= ', ' . $variable;
+        if ([] !== $this->environment) {
+            $description .= sprintf(', environment(%s)', self::describeEnvironment($this->environment));
         }
 
         if (null !== $this->workingDirectory) {
@@ -140,15 +140,16 @@ final class ProcessCommand implements CommandInterface
     }
 
     /**
-     * The variables as a list of "name=value", by name, so that the same environment written in
-     * another order reads the same way here: the program is handed a mapping, and the order the
-     * entries were written in is nothing it can see.
+     * The variables as "name=value" one after another, by name, so that the same environment
+     * written in another order reads the same way here: the program is handed a mapping, and
+     * the order the entries were written in is nothing it can see.
+     *
+     * A name is written out the way a value is, so that one holding a quote or a comma cannot
+     * read as the end of its own entry and the start of something else.
      *
      * @param array<string, string> $environment
-     *
-     * @return list<string>
      */
-    public static function describeEnvironment(array $environment): array
+    public static function describeEnvironment(array $environment): string
     {
         // As strings, for the reason a message payload is sorted that way: comparing the names
         // as PHP does would read "01" and 1 as one name.
@@ -157,10 +158,10 @@ final class ProcessCommand implements CommandInterface
         $described = [];
 
         foreach ($environment as $name => $value) {
-            $described[] = sprintf('%s=%s', $name, var_export($value, true));
+            $described[] = sprintf('%s=%s', var_export($name, true), var_export($value, true));
         }
 
-        return $described;
+        return implode(', ', $described);
     }
 
     private static function assertUsable(string $value, string $what, bool $allowEmpty = false): void

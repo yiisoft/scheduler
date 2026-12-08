@@ -97,15 +97,23 @@ final class PhpCommand implements CommandInterface
             $description .= sprintf(', binary %s', var_export($this->binary, true));
         }
 
-        foreach ($this->options as $option) {
-            $description .= sprintf(', option %s', var_export($option, true));
+        // The options and the environment are each a field of their own, closed where it ends,
+        // so nothing held by one can read as an entry of the other.
+        if ([] !== $this->options) {
+            $options = [];
+
+            foreach ($this->options as $option) {
+                $options[] = var_export($option, true);
+            }
+
+            $description .= sprintf(', options(%s)', implode(' ', $options));
         }
 
-        /** @var array<string, string> $environment The constructor took nothing else. */
-        $environment = $this->environment;
+        if ([] !== $this->environment) {
+            /** @var array<string, string> $environment The constructor took nothing else. */
+            $environment = $this->environment;
 
-        foreach (ProcessCommand::describeEnvironment($environment) as $variable) {
-            $description .= ', ' . $variable;
+            $description .= sprintf(', environment(%s)', ProcessCommand::describeEnvironment($environment));
         }
 
         if (null !== $this->workingDirectory) {
