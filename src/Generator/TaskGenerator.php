@@ -94,11 +94,13 @@ final class TaskGenerator
             $heap = $this->heap();
             /** @var array<string, int> $walked How far this tick has gone into each backlog. */
             $walked = [];
-            // Read here rather than in the constructor: a scheduler builds its generators when
-            // it is built, and a task added to the schedule afterwards is still emitted by this
-            // tick. An occurrence admitted under a revision that does not describe its own task
-            // would send recovery back to the wrong configuration.
-            $revision = $this->schedule->getRevision();
+            // Worked out in the tick rather than in the constructor: a scheduler builds its
+            // generators when it is built, and a task added to the schedule afterwards is still
+            // emitted by this tick. An occurrence admitted under a revision that does not
+            // describe its own task would send recovery back to the wrong configuration. Once
+            // per tick, and only when an occurrence is first admitted to a ledger: describing
+            // every task is work a tick with nothing due, or no ledger, has no use for.
+            $revision = null;
 
             while (!$heap->isEmpty() && $heap->top()[0] <= $now) {
                 $entry = $heap->extract();
@@ -280,18 +282,24 @@ final class TaskGenerator
      *
      * Idempotent by identity, so a process that died between this and the checkpoint below it
      * admits the same occurrence again on the next pass and finds what it already wrote.
+     *
+     * @param string|null $sourceRevision The revision of the schedule, where an occurrence
+     * admitted earlier in the tick has had it worked out already. Set here where it has not,
+     * for the occurrences behind this one.
      */
     private function admit(
         string $taskId,
         DateTimeImmutable $occurrence,
         DateTimeImmutable $now,
-        string $sourceRevision,
+        ?string &$sourceRevision,
     ): ?ExecutionRecord {
         $ledger = $this->schedule->getLedger();
 
         if (null === $ledger) {
             return null;
         }
+
+        $sourceRevision ??= $this->schedule->getRevision();
 
         return $ledger->admit(
             new ExecutionIdentity($this->schedule->getName(), $taskId, $occurrence),

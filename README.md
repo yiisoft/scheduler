@@ -537,10 +537,18 @@ leaves its run waiting the whole window rather than being picked up at once.
 
 ## The execution ledger
 
-The checkpoint records how far the schedule got. The ledger records what became of each
-execution: when it was admitted, which attempt holds it, whether a process was started, and what
-the work came to. It is what a planner reads after a restart to tell a launch that never began
-from a worker still running from work that is already finished.
+The checkpoint records how far the schedule got. The ledger is a record of each execution:
+when it was admitted, which attempt holds it, whether a process was started, and what the work
+came to.
+
+That is what the ledger can hold, and more than the scheduler does with it yet. With a ledger
+the scheduler writes the record of an occurrence, with the revision it was admitted under,
+before the occurrence is emitted; it claims the occurrence before it starts or runs it; it
+records the launch of a worker, and the worker records that it is beginning the work and what
+the work came to; and it gives the process up once the worker is gone. It does not yet recover
+what a planner that died left unfinished: nothing reauthorizes an execution or acts on one whose
+launch was never resolved, which is what those parts of `LedgerCommandInterface` and
+`LedgerQueryInterface` are there for.
 
 ```php
 $schedule = (new Schedule())
