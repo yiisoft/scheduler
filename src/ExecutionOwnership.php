@@ -59,19 +59,39 @@ final class ExecutionOwnership
      * Records what became of a run that never held a process: one skipped because the task is
      * already running, or one made in the tick itself.
      *
-     * Without this the record stays as admission left it, and a backlog read later would offer
-     * work that has already been dealt with.
+     * Written under the authority the run was claimed with, so a record that has been given to
+     * another attempt since refuses it. The ledger's answer is handed back for that reason: the
+     * caller moves the schedule past the occurrence only where {@see self::settles()} says the
+     * ledger has it settled.
+     *
+     * Null where there is no ledger to write to.
      */
-    public function resolved(TaskContext $context, TaskStatus $status, DateTimeImmutable $at): void
+    public function resolved(
+        TaskContext $context,
+        ExecutionAuthority $authority,
+        TaskStatus $status,
+        DateTimeImmutable $at,
+    ): ?TransitionResult {
+        return $this->schedule->getLedger()?->recordOutcome(
+            self::identityOf($context),
+            $authority,
+            self::outcomeOf($status),
+            $at,
+        );
+    }
+
+    /**
+     * Whether the ledger has an outcome for the occurrence after this write: the one just
+     * written, or the one that was there already and is authoritative.
+     *
+     * Anything else leaves the occurrence open in the ledger, and a schedule that moved past it
+     * would have acknowledged work nothing accounts for.
+     */
+    public static function settles(?TransitionResult $result): bool
     {
-        $ledger = $this->schedule->getLedger();
-
-        if (null === $ledger) {
-            return;
-        }
-
-        $identity = self::identityOf($context);
-        $ledger->recordOutcome($identity, $this->authorityOf($identity), self::outcomeOf($status), $at);
+        return null === $result
+            || $result->isAccepted()
+            || TransitionStatus::AlreadyTerminal === $result->status;
     }
 
     /**
@@ -109,6 +129,9 @@ final class ExecutionOwnership
      *
      * Giving the process back is what returns the capacity it occupied, which is why it waits
      * for the process to be gone rather than for the planner to stop caring about it.
+     *
+     * @return TransitionResult|null What the ledger said to giving the process back, null where
+     * there is no ledger.
      */
     public function finished(
         TaskContext $context,
@@ -116,16 +139,30 @@ final class ExecutionOwnership
         TaskStatus $status,
         ?ProcessObservation $observation,
         DateTimeImmutable $at,
-    ): void {
+    ): ?TransitionResult {
         $ledger = $this->schedule->getLedger();
 
         if (null === $ledger) {
-            return;
+            return null;
         }
 
         $identity = self::identityOf($context);
         $ledger->recordOutcome($identity, $authority, self::outcomeOf($status), $at);
-        $ledger->releaseProcess($identity, $authority, $observation, $at);
+
+        return $ledger->releaseProcess($identity, $authority, $observation, $at);
+    }
+
+    /**
+     * What an outcome the ledger already holds is called where the schedule records it.
+     */
+    public static function statusOf(ExecutionOutcome $outcome): TaskStatus
+    {
+        return match ($outcome) {
+            ExecutionOutcome::Done => TaskStatus::Done,
+            ExecutionOutcome::Skipped => TaskStatus::Skipped,
+            ExecutionOutcome::Cancelled => TaskStatus::Cancelled,
+            ExecutionOutcome::Failed => TaskStatus::Failed,
+        };
     }
 
     public static function identityOf(TaskContext $context): ExecutionIdentity

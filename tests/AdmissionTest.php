@@ -7,6 +7,11 @@ namespace Yiisoft\Scheduler\Tests;
 use DateTimeImmutable;
 use PHPUnit\Framework\Attributes\RequiresPhpExtension;
 use PHPUnit\Framework\TestCase;
+use Psr\Clock\ClockInterface;
+use Psr\Log\AbstractLogger;
+use Psr\Log\LogLevel;
+use RuntimeException;
+use Stringable;
 use Yiisoft\Scheduler\Exception\LogicException;
 use Yiisoft\Scheduler\Handler\CallableTaskHandler;
 use Yiisoft\Scheduler\Ledger\ExecutionAuthority;
@@ -21,8 +26,13 @@ use Yiisoft\Scheduler\RecurringTask;
 use Yiisoft\Scheduler\Schedule;
 use Yiisoft\Scheduler\Scheduler;
 use Yiisoft\Scheduler\Tests\Support\InMemoryCache;
+use Yiisoft\Scheduler\Tests\Support\StaleLedgerQueries;
 use Yiisoft\Scheduler\Tests\Support\TestClock;
 
+use function count;
+use function microtime;
+use function sprintf;
+use function str_contains;
 use function usleep;
 
 /**
@@ -180,6 +190,336 @@ final class AdmissionTest extends TestCase
 
         $this->assertCount(1, $ledger->holdingProcess('default', 10), 'the execution it never started still counts');
         $this->reap($restarted);
+    }
+
+    #[RequiresPhpExtension('pcntl')]
+    public function testOneOccurrenceIsStartedByOneOfTwoPlanners(): void
+    {
+        $ledger = new InMemoryLedger();
+        $clock = new TestClock();
+        $task = RecurringTask::cron('* * * * *', static fn() => null)->withId('report');
+
+        // Two planners with a checkpoint each, which is how both come to hold one occurrence.
+        $first = $this->scheduler(new InMemoryCache(), $ledger, $clock, [$task]);
+        $second = $this->scheduler(new InMemoryCache(), $ledger, $clock, [$task]);
+        $first->tick();
+        $second->tick();
+        $clock->advance('+1 minute');
+
+        $first->tick(true);
+        $second->tick(true);
+
+        $this->assertCount(1, $ledger->holdingProcess('default', 10), 'the claim is taken once');
+        $this->assertFalse($second->hasRunningChildren());
+        $this->reap($first);
+    }
+
+    #[RequiresPhpExtension('pcntl')]
+    public function testABacklogNobodyHasTakenOnDoesNotMakeATaskLookRunning(): void
+    {
+        $ledger = new InMemoryLedger();
+        $clock = new TestClock();
+        $cache = new InMemoryCache();
+        $task = RecurringTask::cron('* * * * *', static fn() => null)->withId('report');
+
+        $scheduler = $this->scheduler($cache, $ledger, $clock, [$task], capacity: 1);
+        $scheduler->tick();
+        $clock->advance('+1 minute');
+
+        // More occurrences than a survey reads, none of them taken on by anybody: what a
+        // catch-up leaves behind in a source with little room.
+        $at = new DateTimeImmutable('2026-01-01 00:00:00+00:00');
+
+        for ($minute = 1; $minute <= 1_001; ++$minute) {
+            $owed = new ExecutionIdentity('default', 'backlog', $clock->now()->modify(sprintf('-%d minutes', $minute)));
+            $ledger->admit($owed, 'revision', $at, $at->modify('+1 day'));
+        }
+
+        $due = $clock->now();
+        $scheduler->tick(true);
+
+        $record = $ledger->find(new ExecutionIdentity('default', 'report', $due));
+
+        $this->assertNotNull($record);
+        $this->assertSame(LaunchFact::Started, $record->launch, 'neither skipped nor turned away for room');
+        $this->reap($scheduler);
+    }
+
+    #[RequiresPhpExtension('pcntl')]
+    public function testATaskThatCannotBeToldToBeRunningIsLeftDueRatherThanSkipped(): void
+    {
+        $ledger = new InMemoryLedger();
+        $clock = new TestClock();
+        $cache = new InMemoryCache();
+        $task = RecurringTask::cron('* * * * *', static fn() => null)->withId('report');
+
+        $scheduler = $this->scheduler($cache, $ledger, $clock, [$task]);
+        $scheduler->tick();
+        $clock->advance('+1 minute');
+
+        // As many executions under way as a survey reads, none of them of this task. Whether
+        // one past them is cannot be told.
+        for ($minute = 1; $minute <= 1_000; ++$minute) {
+            $this->hold($ledger, 'other', $clock->now()->modify(sprintf('-%d minutes', $minute)));
+        }
+
+        $due = new ExecutionIdentity('default', 'report', $clock->now());
+        $scheduler->tick(true);
+
+        $record = $ledger->find($due);
+
+        $this->assertNotNull($record);
+        $this->assertNull($record->outcome, 'nothing was written about a run nothing is known of');
+        $this->assertSame(ExecutionPhase::Admitted, $record->phase);
+        $this->assertFalse($scheduler->hasRunningChildren());
+
+        // Still the schedule's to offer: with the others gone, it is started.
+        foreach ($ledger->holdingProcess('default', 1_000) as $held) {
+            $ledger->releaseProcess($held->identity, $held->authority, null, $clock->now());
+        }
+
+        $scheduler->tick(true);
+
+        $this->assertSame(LaunchFact::Started, $ledger->find($due)?->launch);
+        $this->reap($scheduler);
+    }
+
+    #[RequiresPhpExtension('pcntl')]
+    public function testAListenerFailingBeforeTheRunDoesNotLeaveAClaimBehind(): void
+    {
+        $ledger = new InMemoryLedger();
+        $clock = new TestClock();
+        $task = RecurringTask::cron('* * * * *', static fn() => null)->withId('report');
+        $schedule = (new Schedule())
+            ->stateful(new InMemoryCache())
+            ->ledger($ledger)
+            ->capacity(1)
+            ->task($task)
+            ->before(static function (): void {
+                throw new RuntimeException('The listener failed.');
+            });
+
+        $scheduler = new Scheduler([$schedule], new CallableTaskHandler(), $clock);
+        $scheduler->tick();
+        $clock->advance('+1 minute');
+        $due = new ExecutionIdentity('default', 'report', $clock->now());
+
+        try {
+            $scheduler->tick(true);
+            $this->fail('The failure of the listener is the tick\'s to report.');
+        } catch (RuntimeException $error) {
+            $this->assertSame('The listener failed.', $error->getMessage());
+        }
+
+        $record = $ledger->find($due);
+
+        $this->assertNotNull($record);
+        $this->assertSame(LaunchFact::ProvenNotStarted, $record->launch);
+        $this->assertSame(ExecutionOutcome::Failed, $record->outcome);
+        $this->assertSame([], $ledger->occupying('default', 10), 'no slot is held for a worker never started');
+        $this->assertFalse($scheduler->hasRunningChildren());
+    }
+
+    public function testARunMadeInTheTickIsClaimedWithoutTakingASlot(): void
+    {
+        $ledger = new InMemoryLedger();
+        $clock = new TestClock();
+        $occupying = null;
+        $task = RecurringTask::cron('* * * * *', static function () use ($ledger, &$occupying): void {
+            $occupying = $ledger->occupying('default', 10);
+        })->withId('report');
+
+        $scheduler = $this->scheduler(new InMemoryCache(), $ledger, $clock, [$task], capacity: 1);
+        $scheduler->tick();
+        $clock->advance('+1 minute');
+        $due = new ExecutionIdentity('default', 'report', $clock->now());
+
+        $this->assertSame(1, $scheduler->tick());
+
+        $record = $ledger->find($due);
+
+        $this->assertSame([], $occupying, 'the tick is not a worker');
+        $this->assertNotNull($record);
+        $this->assertSame(LaunchFact::ProvenNotStarted, $record->launch);
+        $this->assertSame(ExecutionOutcome::Done, $record->outcome);
+    }
+
+    public function testWorkTheLedgerSaysIsDoneIsNotDoneAgainInTheTick(): void
+    {
+        $ledger = new InMemoryLedger();
+        $clock = new TestClock();
+        $cache = new InMemoryCache();
+        $ran = 0;
+        $task = RecurringTask::cron('* * * * *', static function () use (&$ran): void {
+            ++$ran;
+        })->withId('report');
+
+        $scheduler = $this->scheduler($cache, $ledger, $clock, [$task]);
+        $scheduler->tick();
+        $clock->advance('+1 minute');
+
+        // The run was made and written to the ledger, and the checkpoint never heard of it:
+        // the occurrence comes round again with its outcome already recorded.
+        $done = new ExecutionIdentity('default', 'report', $clock->now());
+        $authority = ExecutionAuthority::forAttempt($done, 1);
+        $ledger->admit($done, 'revision', $clock->now(), $clock->now()->modify('+1 day'));
+        $ledger->claim($done, $authority, $clock->now());
+        $ledger->recordOutcome($done, $authority, ExecutionOutcome::Done, $clock->now());
+
+        $this->assertSame(0, $scheduler->tick());
+        $this->assertSame(0, $scheduler->tick(), 'and the schedule has moved past it');
+        $this->assertSame(0, $ran);
+    }
+
+    public function testAnOutcomeTheLedgerRefusesIsNotAcknowledged(): void
+    {
+        $ledger = new InMemoryLedger();
+        $clock = new TestClock();
+        $task = RecurringTask::cron('* * * * *', static function () use ($ledger, $clock): void {
+            // Recovery gives the execution to another attempt while this one is at work.
+            $identity = new ExecutionIdentity('default', 'report', $clock->now());
+            $ledger->reauthorize($identity, ExecutionAuthority::forAttempt($identity, 1), $clock->now());
+        })->withId('report');
+
+        $logger = new class extends AbstractLogger {
+            /** @var list<string> */
+            public array $warnings = [];
+
+            public function log($level, string|Stringable $message, array $context = []): void
+            {
+                if (LogLevel::WARNING === $level) {
+                    $this->warnings[] = (string) $message;
+                }
+            }
+        };
+
+        $schedule = (new Schedule())->stateful(new InMemoryCache())->ledger($ledger)->task($task);
+        $scheduler = new Scheduler([$schedule], new CallableTaskHandler(), $clock, null, $logger);
+        $scheduler->tick();
+        $clock->advance('+1 minute');
+        $due = new ExecutionIdentity('default', 'report', $clock->now());
+
+        $scheduler->tick();
+
+        $record = $ledger->find($due);
+
+        $this->assertNotNull($record);
+        $this->assertNull($record->outcome, 'the attempt that was replaced does not write over its replacement');
+        $this->assertSame(2, $record->attempt);
+        $this->assertCount(1, $logger->warnings);
+        $this->assertStringContainsString('The ledger refused what became of task', $logger->warnings[0]);
+    }
+
+    #[RequiresPhpExtension('pcntl')]
+    public function testAChildStillRunningCountsWhateverALaggingReadSays(): void
+    {
+        $ledger = new InMemoryLedger();
+        $queries = new StaleLedgerQueries($ledger);
+        $clock = new TestClock();
+        $task = RecurringTask::cron('* * * * *', static fn() => null)->withId('report')
+            ->withOverlap(Overlap::Allow);
+        $schedule = (new Schedule())
+            ->stateful(new InMemoryCache())
+            ->ledger($ledger, $queries)
+            ->capacity(1)
+            ->task($task);
+
+        $scheduler = new Scheduler([$schedule], new CallableTaskHandler(), $clock);
+        $scheduler->tick();
+        $clock->advance('+1 minute');
+        $scheduler->tick(true);
+
+        $this->assertCount(1, $ledger->holdingProcess('default', 10));
+
+        // The read side has not heard of the child yet, and the planner that started it has.
+        $clock->advance('+1 minute');
+        $scheduler->tick(true);
+
+        $this->assertCount(1, $ledger->holdingProcess('default', 10), 'the one slot is still taken');
+        $this->reap($scheduler);
+    }
+
+    #[RequiresPhpExtension('pcntl')]
+    public function testAChildCollectedGivesItsRoomBackWhateverALaggingReadSays(): void
+    {
+        $ledger = new InMemoryLedger();
+        $queries = new StaleLedgerQueries($ledger);
+        $clock = new TestClock();
+        $task = RecurringTask::cron('* * * * *', static fn() => null)->withId('report')
+            ->withOverlap(Overlap::Allow);
+        $schedule = (new Schedule())
+            ->stateful(new InMemoryCache())
+            ->ledger($ledger, $queries)
+            ->capacity(1)
+            ->task($task);
+
+        $scheduler = new Scheduler([$schedule], new CallableTaskHandler(), $clock);
+        $scheduler->tick();
+        $clock->advance('+1 minute');
+        $scheduler->tick(true);
+
+        // The read side shows the child holding its process, and goes on showing it after the
+        // planner has collected the child and given the process back.
+        $queries->fallBehind();
+        $this->reap($scheduler);
+        $this->assertSame([], $ledger->holdingProcess('default', 10));
+
+        $clock->advance('+1 minute');
+        $due = new ExecutionIdentity('default', 'report', $clock->now());
+        $scheduler->tick(true);
+
+        $this->assertSame(LaunchFact::Started, $ledger->find($due)?->launch, 'the room came back with the child');
+        $this->reap($scheduler);
+    }
+
+    #[RequiresPhpExtension('pcntl')]
+    public function testTheLoopWaitsBeforeAskingAgainForRoomItWasRefused(): void
+    {
+        $ledger = new InMemoryLedger();
+        // The time of day, moved by hand: the loop sleeps for as long as its clock says it has.
+        $clock = new class implements ClockInterface {
+            public int $ahead = 0;
+
+            public function now(): DateTimeImmutable
+            {
+                return (new DateTimeImmutable())->modify(sprintf('+%d seconds', $this->ahead));
+            }
+        };
+        /** @var Scheduler|null $scheduler */
+        $scheduler = null;
+
+        $logger = new class extends AbstractLogger {
+            /** @var list<float> */
+            public array $refusedAt = [];
+            public ?Scheduler $scheduler = null;
+
+            public function log($level, string|Stringable $message, array $context = []): void
+            {
+                if (!str_contains((string) $message, 'has no room')) {
+                    return;
+                }
+
+                $this->refusedAt[] = microtime(true);
+
+                if (count($this->refusedAt) > 1) {
+                    $this->scheduler?->stop();
+                }
+            }
+        };
+
+        $task = RecurringTask::cron('* * * * *', static fn() => null)->withId('report');
+        $schedule = (new Schedule())->stateful(new InMemoryCache())->ledger($ledger)->capacity(1)->task($task);
+        $scheduler = new Scheduler([$schedule], new CallableTaskHandler(), $clock, null, $logger);
+        $logger->scheduler = $scheduler;
+
+        $scheduler->tick();
+        $clock->ahead = 60;
+        $this->hold($ledger, 'other', $clock->now()->modify('-1 hour'));
+
+        $scheduler->run(0.01);
+
+        $this->assertCount(2, $logger->refusedAt);
+        $this->assertGreaterThan(0.9, $logger->refusedAt[1] - $logger->refusedAt[0], 'a run left due is not asked about again at once');
     }
 
     private function hold(InMemoryLedger $ledger, string $taskId, DateTimeImmutable $occurrence): ExecutionIdentity

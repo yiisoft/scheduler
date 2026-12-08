@@ -124,8 +124,11 @@ final class Schedule
      *
      * Without a ledger the question is answered from the runs this process started, which is
      * all a schedule remembering nothing can answer from. With one it is answered from the
-     * executions that durably hold a process, so a restart does not let a task overlap itself
-     * and neither does a second planner.
+     * executions the ledger says are under way, so a run started before a restart, or by
+     * another planner, is seen as well.
+     *
+     * Seen, not locked out: two planners deciding different occurrences of one task at the same
+     * moment both read that it is not running, and both start it. See {@see Admission}.
      */
     public function overlap(Overlap $overlap): static
     {
@@ -145,6 +148,9 @@ final class Schedule
      * Counted from the ledger where there is one, so an execution holding a process survives
      * the planner that started it: capacity comes back when the execution gives the process up,
      * and not when a planner stops or a worker is seen to exit.
+     *
+     * Two planners reading at the same moment may both take the last room, so the capacity is
+     * how much work a source starts and not a limit it can never pass. See {@see Admission}.
      *
      * @param int $capacity How many at once, at least one.
      */

@@ -201,8 +201,9 @@ A few things to know about the forked mode:
   needs to clean up after itself should do so before it returns;
 - a task whose previous run is still going is skipped instead of being started a second time,
   so one that takes longer than its own interval cannot pile up a process per due time. A task
-  that wants the opposite says so, and a schedule with a ledger answers the question across
-  planners and restarts: see [below](#overlapping-runs-and-the-room-to-run-them).
+  that wants the opposite says so, and a schedule with a ledger also answers from what other
+  planners started and from before a restart: see
+  [below](#overlapping-runs-and-the-room-to-run-them).
   `--max-processes` caps the total as well: once that many are running, the next due task
   waits for a slot instead of being started alongside them;
 - stopping the daemon asks the running tasks to stop with `SIGTERM` and waits five seconds for
@@ -462,13 +463,16 @@ $schedule->capacity(4);
 
 A run due with no room left is given back rather than recorded. Nothing moves past it, and the
 next tick offers it again — which is the difference between the two decisions above: the task's
-answer settles an occurrence, while a full source only delays one.
+answer settles an occurrence, while a full source only delays one. `schedule:work` does not ask
+again at once: it leaves the schedule alone for a second, then two, doubling up to thirty for as
+long as it is turned away, and asks straight away when one of its own task processes finishes.
+Its other schedules are not kept waiting meanwhile.
 
-Both questions are answered from [the ledger](#the-execution-ledger) where there is one, which
-is what makes the answers true beyond this process. An execution that holds a process holds it
-until the ledger is told the process is gone, so a planner that was restarted still sees the
-work its predecessor started, and so does a planner on another host. Capacity comes back when
-the execution gives the process up, and not when a planner stops or a worker is seen to exit.
+Both questions are answered from [the ledger](#the-execution-ledger) where there is one, so
+the answers take in more than this process. An execution that holds a process holds it until
+the ledger is told the process is gone, so a planner that was restarted still sees the work its
+predecessor started, and so does a planner on another host. Capacity comes back when the
+execution gives the process up, and not when a planner stops or a worker is seen to exit.
 
 Without a ledger a schedule can only answer from the runs this process started, which is what
 it has always answered from, and a restart forgets them. The same holds for a ledger given only
@@ -480,9 +484,28 @@ An execution counts from the moment a planner takes the right to launch it rathe
 moment its process exists, because the gap between the two is where a planner dies and leaves a
 worker nobody wrote down. It stops counting when the execution gives its process up.
 
-A capacity is how much work a source starts, not a lock. Two planners reading at the same time
-see the same room and may both take it; what the ledger settles is one occurrence at a time,
-which is what keeps two planners off one run.
+Between planners running at the same time both answers are best effort. A planner reads what
+is under way and then claims the one occurrence it is deciding; nothing reserves the room or
+the task across occurrences. Two planners reading at the same moment therefore see the same
+executions, and
+
+- may both take the last room of a source, which then runs one more than its capacity;
+- may each start a different occurrence of a task set to `Overlap::Skip`, which then overlaps
+  itself.
+
+What the ledger does settle is one occurrence at a time: a claim is taken once, so two planners
+never start the same run. A capacity is how much work a source starts, not a lock, and
+`Overlap::Skip` is a planner not starting what it can see running. A source that needs either
+to hold strictly is planned from one process at a time.
+
+A planner counts what it knows for itself beside what it read: a task process it started and
+has not collected counts even where the read does not show it yet, and one it has collected and
+given back does not count although the read still does. That is what keeps a replica that is
+behind from costing a slot or giving one away.
+
+A read that stops at a thousand executions under way has not seen the rest. The source then has
+no room, and a task set to `Overlap::Skip` that was not among the thousand is left due rather
+than recorded as skipped, because nothing says whether it is running.
 
 Capacity and `--max-processes` are different questions. The capacity is of the source: how many
 executions of this schedule may be going at once, wherever they are. `--max-processes` is this

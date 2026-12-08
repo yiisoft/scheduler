@@ -376,4 +376,9 @@ final class AdmittedLedger implements LedgerCommandInterface, LedgerQueryInterfa
     {
         return $this->ledger->holdingProcess($source, $limit, $after);
     }
+
+    public function occupying(string $source, int $limit, ?ExecutionIdentity $after = null): array
+    {
+        return $this->ledger->occupying($source, $limit, $after);
+    }
 }
