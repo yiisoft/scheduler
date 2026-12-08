@@ -189,18 +189,20 @@ final class InMemoryLedger implements LedgerCommandInterface, LedgerQueryInterfa
     public function releaseProcess(
         ExecutionIdentity $identity,
         ExecutionAuthority $authority,
+        LaunchDescription $process,
         ?ProcessObservation $observation,
         DateTimeImmutable $at,
     ): TransitionResult {
         // Not refused once terminal: giving up a process is how a finished execution stops
         // counting against capacity, and that has to work after its outcome is in. Refused
         // when there is no process, because the observation explains a release and a record
-        // that released nothing has nothing to explain.
+        // that released nothing has nothing to explain, and when the process is not the one
+        // named, because a release that arrives twice would give up the one launched since.
         return $this->transition(
             $identity,
             $authority,
             false,
-            static fn(ExecutionRecord $record): bool => $record->holdsProcess(),
+            static fn(ExecutionRecord $record): bool => true === $record->process?->equals($process),
             static fn(ExecutionRecord $record): ExecutionRecord => self::with(
                 $record,
                 process: null,

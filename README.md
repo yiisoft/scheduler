@@ -593,6 +593,9 @@ $ledger = new DbLedger(new Connection(new Driver('sqlite:' . __DIR__ . '/runtime
 $ledger->createTable(); // once; an application with migrations writes the table in one instead
 ```
 
+The ledger commits each record before it returns, so it is refused inside a transaction the
+application has open on the same connection: give it a connection of its own.
+
 Any other driver that package has works the same way. `InMemoryLedger` implements the same two
 interfaces and survives nothing, which makes it the right choice for a single process and the
 wrong one for the recovery a ledger exists for, and an application keeping executions in its own

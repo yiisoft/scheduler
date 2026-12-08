@@ -1063,9 +1063,15 @@ final class Scheduler
      */
     private function releaseWorker(Schedule $schedule, ExecutionRecord $execution, ProcessObservation $observation): ?TransitionResult
     {
+        // The record is the one the launch came back with, so it carries the worker's process.
+        if (null === $execution->process) {
+            return null;
+        }
+
         return $schedule->getLedger()?->releaseProcess(
             $execution->identity,
             $execution->authority,
+            $execution->process,
             $observation,
             $this->clock->now(),
         );

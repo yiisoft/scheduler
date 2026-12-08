@@ -69,6 +69,7 @@ final class UnwritableLedger implements LedgerCommandInterface, LedgerQueryInter
     public function releaseProcess(
         ExecutionIdentity $identity,
         ExecutionAuthority $authority,
+        LaunchDescription $process,
         ?ProcessObservation $observation,
         DateTimeImmutable $at,
     ): TransitionResult {

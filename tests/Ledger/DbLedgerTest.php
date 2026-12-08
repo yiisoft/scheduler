@@ -7,10 +7,12 @@ namespace Yiisoft\Scheduler\Tests\Ledger;
 use PHPUnit\Framework\Attributes\RequiresPhpExtension;
 use Yiisoft\Db\Sqlite\Connection;
 use Yiisoft\Db\Sqlite\Driver;
+use Yiisoft\Scheduler\Exception\LogicException;
 use Yiisoft\Scheduler\Ledger\DbLedger;
 use Yiisoft\Scheduler\Ledger\ExecutionAuthority;
 use Yiisoft\Scheduler\Ledger\ExecutionIdentity;
 use Yiisoft\Scheduler\Ledger\ExecutionOutcome;
+use Yiisoft\Scheduler\Ledger\ExecutionPhase;
 use Yiisoft\Scheduler\Ledger\LaunchFact;
 use Yiisoft\Scheduler\Ledger\LedgerCommandInterface;
 use Yiisoft\Scheduler\Ledger\LedgerQueryInterface;
@@ -108,6 +110,40 @@ final class DbLedgerTest extends LedgerContractTestCase
         $this->assertCount(0, $this->open()->unresolved('writers', 200));
     }
 
+    public function testACommandInsideATransactionTheApplicationOpenedIsRefused(): void
+    {
+        // Committing there would release a savepoint, and the record could still be rolled
+        // back after the planner had moved its checkpoint past the occurrence.
+        $identity = $this->identity();
+        $this->ledger();
+        $connection = $this->connection();
+        $ledger = new DbLedger($connection);
+        $record = $ledger->admit($identity, 'rev-1', $this->at(), $this->at('+1 hour'));
+        $other = new ExecutionIdentity($identity->source, 'other-task', $identity->occurrence);
+
+        $transaction = $connection->beginTransaction();
+        $refused = [];
+
+        try {
+            foreach ([
+                'admit' => fn() => $ledger->admit($other, 'rev-1', $this->at(), $this->at('+1 hour')),
+                'claim' => fn() => $ledger->claim($identity, $record->authority, $this->at()),
+            ] as $command => $call) {
+                try {
+                    $call();
+                } catch (LogicException) {
+                    $refused[] = $command;
+                }
+            }
+        } finally {
+            $transaction->rollBack();
+        }
+
+        $this->assertSame(['admit', 'claim'], $refused);
+        $this->assertNull($ledger->find($other));
+        $this->assertSame(ExecutionPhase::Admitted, $ledger->find($identity)?->phase);
+    }
+
     public function testTwoConnectionsAdmittingOneOccurrenceIsOneExecution(): void
     {
         // Two planners on two machines reaching the same due time, which is the race the
@@ -153,7 +189,7 @@ final class DbLedgerTest extends LedgerContractTestCase
         $record = $ledger->admit($identity, 'rev-1', $this->at(), $this->at('+1 hour'));
         $ledger->claim($identity, $record->authority, $this->at());
         $ledger->recordLaunch($identity, $record->authority, LaunchFact::Started, $this->process(), $this->at());
-        $ledger->releaseProcess($identity, $record->authority, new ProcessObservation(), $this->at());
+        $ledger->releaseProcess($identity, $record->authority, $this->process(), new ProcessObservation(), $this->at());
 
         $found = $this->open()->find($identity);
 
@@ -253,7 +289,7 @@ final class DbLedgerTest extends LedgerContractTestCase
 
         $this->assertCount(1, $ledger->unresolved($identity->source, 10));
 
-        $ledger->releaseProcess($identity, $record->authority, new ProcessObservation(0), $this->at('+2 minutes'));
+        $ledger->releaseProcess($identity, $record->authority, $this->process(), new ProcessObservation(0), $this->at('+2 minutes'));
 
         $this->assertSame([], $ledger->unresolved($identity->source, 10));
         $this->assertSame([], $ledger->holdingProcess($identity->source, 10));
@@ -339,6 +375,7 @@ final class DbLedgerTest extends LedgerContractTestCase
             $result = $releases->releaseProcess(
                 $identity,
                 ExecutionAuthority::forAttempt($identity, 1),
+                $this->process(),
                 new ProcessObservation(0),
                 $this->at(),
             );

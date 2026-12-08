@@ -34,11 +34,13 @@ use const SORT_ASC;
  * any driver that package has, and an application that would rather use its own ORM implements
  * {@see LedgerCommandInterface} and {@see LedgerQueryInterface} instead and never loads this.
  *
- * Every transition is one `UPDATE` whose `WHERE` carries the authority the caller named, and the
- * number of rows it changed is the answer: a row was changed or the record was not this caller's
- * to change, with nothing in between for a crash to land in. The record is re-read afterwards in
- * the same transaction, so what comes back is what the database holds and not what the caller
- * hoped it wrote.
+ * Every command is a transaction of its own, begun and committed here, and one that finds a
+ * transaction already open on the connection is refused: what the ledger returns has to be in
+ * the database by then, not waiting on a commit somebody else may never make. A transition
+ * takes its row by writing to it, reads it as that write left it, decides on what it read, and
+ * writes the change to the row it decided on, named by the authority and the count it read.
+ * The record is read back in the same transaction, so what comes back is what the database
+ * holds and not what the caller hoped it wrote.
  *
  * The schedule checkpoint is a separate thing and stays where it is. This table holds executions.
  */
@@ -105,6 +107,7 @@ final class DbLedger implements LedgerCommandInterface, LedgerQueryInterface
         DateTimeImmutable $recoveryDeadline,
     ): ExecutionRecord {
         $this->loadSchema();
+        $this->refuseOpenTransaction();
 
         /** @var ExecutionRecord */
         return $this->db->transaction(function () use ($identity, $sourceRevision, $at, $recoveryDeadline) {
@@ -138,6 +141,7 @@ final class DbLedger implements LedgerCommandInterface, LedgerQueryInterface
                 'started_at' => null,
                 'resolved_at' => null,
                 'may_have_run_before' => false,
+                'writes' => 0,
             ], false)->execute();
 
             $row = $this->row($identity);
@@ -271,18 +275,20 @@ final class DbLedger implements LedgerCommandInterface, LedgerQueryInterface
     public function releaseProcess(
         ExecutionIdentity $identity,
         ExecutionAuthority $authority,
+        LaunchDescription $process,
         ?ProcessObservation $observation,
         DateTimeImmutable $at,
     ): TransitionResult {
         // Not refused once terminal: giving up a process is how a finished execution stops
         // counting against capacity, and that has to work after its outcome is in. Refused
         // when there is no process, because the observation explains a release and a record
-        // that released nothing has nothing to explain.
+        // that released nothing has nothing to explain, and when the process is not the one
+        // named, because a release that arrives twice would give up the one launched since.
         return $this->transition(
             $identity,
             $authority,
             false,
-            static fn(ExecutionRecord $record): bool => $record->holdsProcess(),
+            static fn(ExecutionRecord $record): bool => true === $record->process?->equals($process),
             static fn(ExecutionRecord $record): array => [
                 'process_host' => null,
                 'process_pid' => null,
@@ -397,6 +403,10 @@ final class DbLedger implements LedgerCommandInterface, LedgerQueryInterface
                 'started_at' => ColumnBuilder::string(26),
                 'resolved_at' => ColumnBuilder::string(26),
                 'may_have_run_before' => ColumnBuilder::boolean()->notNull(),
+                // How many commands have taken the row. Counted so that taking it always
+                // changes it, which is the only way every database says whether a row was
+                // there to take, and so that a change is written to the row it was decided on.
+                'writes' => ColumnBuilder::integer()->notNull(),
             ])->execute();
         } catch (Throwable $error) {
             // Two workers setting the ledger up at once both get past the check above, and the
@@ -420,17 +430,20 @@ final class DbLedger implements LedgerCommandInterface, LedgerQueryInterface
     /**
      * One transition, decided and written while the row is this transaction's alone.
      *
-     * The row is written to before it is read, with a value it already has, which is what
-     * takes it: every database holds a row for the transaction that wrote to it, and two
-     * commands on one execution then run one after the other. What is read afterwards is the
-     * row as the last of them left it, the decision is made on that, and nothing can change it
-     * before the write below lands. A transition that depended on two columns used to be two
-     * statements with the other command free to commit between them, which turned away an
-     * outcome reported as a process was given up.
+     * The row is written to before it is read, by counting the write in `writes`, which is
+     * what takes it: every database holds a row for the transaction that wrote to it, and two
+     * commands on one execution then run one after the other. A count that changed no row
+     * found none to take, and the answer is that the execution is missing without reading
+     * for it: a row admitted a moment later would be read without being held. What is read
+     * afterwards is the row as the last command left it, the decision is made on that, and the
+     * change is written to the row carrying the authority and the count that were read, so a
+     * database that did not hold the row fails the command instead of writing a decision made
+     * on another state of it.
      *
      * Read after the write rather than before it for a second reason: under REPEATABLE READ,
      * which is what MySQL gives by default, the first plain `SELECT` of a transaction fixes
-     * what every later read in it sees, and a write is not one.
+     * what every later read in it sees, and a write is not one. That holds only while the
+     * transaction is this command's own, which is one reason an open one is refused.
      *
      * Every value written is an ordinary one. Nothing is left for the database to work out
      * from a condition, which is not something every database lets an assignment be.
@@ -449,21 +462,30 @@ final class DbLedger implements LedgerCommandInterface, LedgerQueryInterface
         callable $columns,
     ): TransitionResult {
         $this->loadSchema();
+        $this->refuseOpenTransaction();
 
         /** @var TransitionResult */
         return $this->db->transaction(function () use ($identity, $authority, $refuseTerminal, $allows, $columns) {
             $key = ['identity_key' => $identity->key()];
 
-            $this->db->createCommand()->update(
+            $taken = $this->db->createCommand()->update(
                 $this->table,
-                ['attempt' => new Expression($this->db->getQuoter()->quoteColumnName('attempt'))],
+                ['writes' => new Expression($this->db->getQuoter()->quoteColumnName('writes') . ' + 1')],
                 $key,
             )->execute();
+
+            if (1 !== $taken) {
+                return TransitionResult::missing();
+            }
 
             $row = $this->row($identity);
 
             if (null === $row) {
-                return TransitionResult::missing();
+                throw new RuntimeException(sprintf(
+                    'The execution of task "%s" at %s was taken for a change and could not be read.',
+                    $identity->taskId,
+                    $identity->occurrence->format(DATE_ATOM),
+                ));
             }
 
             $record = self::record($row);
@@ -482,12 +504,25 @@ final class DbLedger implements LedgerCommandInterface, LedgerQueryInterface
                 return TransitionResult::phaseNotAllowed($record);
             }
 
-            $this->db->createCommand()->update($this->table, $columns($record), $key)->execute();
+            $written = $this->db->createCommand()->update($this->table, $columns($record), [
+                ...$key,
+                'authority' => $record->authority->token,
+                'writes' => self::readInt($row['writes']),
+            ])->execute();
 
-            /** @var array<string, mixed> $written */
-            $written = $this->row($identity);
+            if (1 !== $written) {
+                // Thrown, so the transaction is rolled back and the count with it.
+                throw new RuntimeException(sprintf(
+                    'The execution of task "%s" at %s changed while it was held for a change.',
+                    $identity->taskId,
+                    $identity->occurrence->format(DATE_ATOM),
+                ));
+            }
 
-            return TransitionResult::accepted(self::record($written));
+            /** @var array<string, mixed> $after */
+            $after = $this->row($identity);
+
+            return TransitionResult::accepted(self::record($after));
         });
     }
 
@@ -531,6 +566,22 @@ final class DbLedger implements LedgerCommandInterface, LedgerQueryInterface
         }
 
         return $records;
+    }
+
+    /**
+     * A command of the ledger is durable when it returns, which it is not inside a transaction
+     * the application opened: committing there releases a savepoint, and the planner would
+     * move its checkpoint past an occurrence whose record a rollback can still take away.
+     */
+    private function refuseOpenTransaction(): void
+    {
+        if (null !== $this->db->getTransaction()) {
+            throw new LogicException(
+                'The ledger was called inside a transaction that is already open on its connection.'
+                . ' What it writes has to be committed when it returns, so give it a connection'
+                . ' of its own or call it outside the transaction.',
+            );
+        }
     }
 
     /**
