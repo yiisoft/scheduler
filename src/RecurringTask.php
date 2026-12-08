@@ -218,7 +218,8 @@ final class RecurringTask
      *
      * The generated identifier is derived from the description the trigger gives of itself and
      * from what the task is: the command name, the class of an object, the type and payload of
-     * a queue message, or the file and line a closure is declared at. Tasks that are alike in
+     * a queue message, the file and line a closure is declared at, or the class of a command
+     * and the description it gives of itself. Tasks that are alike in
      * all of that need identifiers of their own to be in one schedule. Such are closures
      * created in a loop, which are one line of code however many of them there are, and objects
      * of one class differing in what they were constructed with, which the class name alone
@@ -315,9 +316,11 @@ final class RecurringTask
 
         // A command describes itself, and describes itself the same way every time it is built:
         // what it runs is the whole of what it is, while a callable or a message is read here
-        // for the part of it that says which task it is.
+        // for the part of it that says which task it is. Its class goes in front, because the
+        // class is what picks the executor: two classes describing themselves alike are run
+        // by different executors and are different tasks.
         if ($task instanceof CommandInterface) {
-            return (string) $task;
+            return sprintf('%s:%s', $task::class, (string) $task);
         }
 
         // Messages of one class are told apart by their type and their payload: GenericMessage is

@@ -12,6 +12,8 @@ use Yiisoft\Scheduler\Executor\CallableCommand;
 use Yiisoft\Scheduler\Executor\PhpCommand;
 use Yiisoft\Scheduler\Executor\ProcessCommand;
 use Yiisoft\Scheduler\RecurringTask;
+use Yiisoft\Scheduler\Tests\Support\CountingCommand;
+use Yiisoft\Scheduler\Tests\Support\OtherCountingCommand;
 
 use function sprintf;
 
@@ -136,6 +138,23 @@ final class CommandTest extends TestCase
         $this->assertNotSame(
             RecurringTask::cron('@daily', new ProcessCommand('report.php'))->getId(),
             RecurringTask::cron('@daily', new PhpCommand('report.php'))->getId(),
+        );
+    }
+
+    public function testTwoCommandClassesDescribingThemselvesAlikeAreTwoTasks(): void
+    {
+        $this->assertSame((string) new CountingCommand(), (string) new OtherCountingCommand());
+        $this->assertNotSame(
+            RecurringTask::cron('@daily', new CountingCommand())->getId(),
+            RecurringTask::cron('@daily', new OtherCountingCommand())->getId(),
+        );
+    }
+
+    public function testACommandOfOneClassAndDescriptionIsOneTaskHoweverOftenItIsBuilt(): void
+    {
+        $this->assertSame(
+            RecurringTask::cron('@daily', new CountingCommand())->getId(),
+            RecurringTask::cron('@daily', new CountingCommand())->getId(),
         );
     }
 
