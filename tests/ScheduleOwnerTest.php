@@ -28,6 +28,7 @@ use Yiisoft\Scheduler\Tests\Support\InMemoryMutex;
 use Yiisoft\Scheduler\TaskContext;
 use Yiisoft\Scheduler\TaskStatus;
 use Yiisoft\Scheduler\Tests\Support\TestClock;
+use PHPUnit\Framework\Attributes\DataProvider;
 
 use function array_filter;
 use function function_exists;
@@ -174,7 +175,7 @@ final class ScheduleOwnerTest extends TestCase
         );
 
         $async = pcntl_async_signals(true);
-        pcntl_signal(SIGALRM, static fn() => $scheduler->stop());
+        pcntl_signal(SIGALRM, $scheduler->stop(...));
         pcntl_alarm(4);
 
         try {
@@ -601,11 +602,11 @@ final class ScheduleOwnerTest extends TestCase
      * A task named with withId() keeps its identifier through a change of what it runs or
      * when, so the identifiers alone would read two different schedules as one.
      *
-     * @dataProvider schedulesThatDifferBehindTheSameIdentifiers
      *
      * @param callable(Schedule): Schedule $before
      * @param callable(Schedule): Schedule $after
      */
+    #[DataProvider('schedulesThatDifferBehindTheSameIdentifiers')]
     public function testAPlannerIsFencedByAChangeTheIdentifiersDoNotShow(callable $before, callable $after): void
     {
         $cache = new InMemoryCache();
