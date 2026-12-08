@@ -174,6 +174,11 @@ a process group of its own, and the daemon signals the group. A program started 
 extensions are missing, or on Windows, is left running, so give a task there a program that can
 be left to finish.
 
+The same holds without the daemon. A `schedule:run` started by cron, or any other process a
+`SIGTERM` would end, passes the signal on to the program it is waiting for, gives it five
+seconds and kills it, and then ends of the signal itself. A process that handles `SIGTERM`
+itself is left to decide what to do with it, and waits for the program as it would have.
+
 `CallableCommand::of()` names a service and a method instead of holding a callable. It is
 resolved by the container the executor was built with, which is the container of the process
 doing the work: a task declared in a configuration file can then use the services of the

@@ -12,6 +12,7 @@ use Yiisoft\Scheduler\TaskContext;
 use function array_replace;
 use function function_exists;
 use function getenv;
+use function hrtime;
 use function is_resource;
 use function pcntl_signal;
 use function pcntl_signal_dispatch;
@@ -26,7 +27,9 @@ use function sprintf;
 use function usleep;
 
 use const DIRECTORY_SEPARATOR;
+use const PHP_INT_MAX;
 use const SIG_DFL;
+use const SIGKILL;
 use const SIGTERM;
 
 /**
@@ -44,16 +47,27 @@ use const SIGTERM;
  * the program is stopped with it: the signal is passed on to the program, and the task process
  * ends of it once the program has. That takes ext-pcntl and ext-posix, and is done only where
  * a SIGTERM would end this process; one handling the signal itself, as the daemon running its
- * tasks one after another does, waits for the program as before. A program that ignores
- * SIGTERM is killed with its task process: the scheduler signals the process group the task
- * process makes for itself. One started where the two extensions are missing, or on Windows,
- * outlives its task process.
+ * tasks one after another does, waits for the program as before.
  *
- * There is no time limit here: how long a task may run is the business of the scheduler that
- * starts it rather than of this executor.
+ * The wait that follows a SIGTERM passed on is five seconds at most, and the program is killed
+ * when they are over. It is the same wherever the SIGTERM found this process, a task process
+ * of the daemon, a tick run from cron or a call made by hand: the last two have no scheduler
+ * above them to end the wait. Under the daemon a program that ignores SIGTERM is killed with
+ * its task process as well: the scheduler signals the process group the task process makes
+ * for itself. One started where the two extensions are missing, or on Windows, outlives its
+ * task process.
+ *
+ * There is no time limit on a run nobody asked to stop: how long a task may run is the
+ * business of the scheduler that starts it rather than of this executor.
  */
 final class ProcessExecutor implements ExecutorInterface
 {
+    /**
+     * How long a program is given to stop once the SIGTERM was passed on to it, before it is
+     * killed. The time a shutdown of the scheduler gives its task processes.
+     */
+    private const TERMINATION_TIMEOUT_SECONDS = 5;
+
     public function execute(CommandInterface $command, TaskContext $context): mixed
     {
         if (!$command instanceof ProcessCommand) {
@@ -149,7 +163,8 @@ final class ProcessExecutor implements ExecutorInterface
     }
 
     /**
-     * Waits for the program, sending it the SIGTERM this process was sent while it waits.
+     * Waits for the program, sending it the SIGTERM this process was sent while it waits, and
+     * a SIGKILL once it has had its time to stop.
      *
      * @param resource $process
      * @param ArrayObject<string, bool> $state Whether a SIGTERM arrived, under "terminated".
@@ -158,14 +173,20 @@ final class ProcessExecutor implements ExecutorInterface
      */
     private static function awaitPassingOnTermination($process, ArrayObject $state): array
     {
-        $passedOn = false;
+        $killAt = null;
 
         while (true) {
             pcntl_signal_dispatch();
 
-            if (!$passedOn && true === $state['terminated']) {
+            if (null === $killAt && true === $state['terminated']) {
                 proc_terminate($process, SIGTERM);
-                $passedOn = true;
+                $killAt = hrtime(true) + self::TERMINATION_TIMEOUT_SECONDS * 1_000_000_000;
+            }
+
+            // Nobody else may be there to end the wait for a program that does not stop.
+            if (null !== $killAt && hrtime(true) >= $killAt) {
+                proc_terminate($process, SIGKILL);
+                $killAt = PHP_INT_MAX;
             }
 
             $status = proc_get_status($process);

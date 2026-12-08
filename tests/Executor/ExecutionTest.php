@@ -27,6 +27,7 @@ use Yiisoft\Scheduler\Trigger\CronExpressionTrigger;
 use Yiisoft\Scheduler\Executor\CommandInterface;
 
 use function array_map;
+use function dirname;
 use function explode;
 use function file_get_contents;
 use function file_put_contents;
@@ -37,6 +38,10 @@ use function mkdir;
 use function pcntl_signal;
 use function pcntl_signal_get_handler;
 use function posix_kill;
+use function proc_close;
+use function proc_get_status;
+use function proc_open;
+use function proc_terminate;
 use function rmdir;
 use function sprintf;
 use function sys_get_temp_dir;
@@ -353,6 +358,69 @@ final class ExecutionTest extends TestCase
             [sprintf('The task process was terminated by signal %d.', SIGTERM)],
             $dispatcher->failures,
         );
+    }
+
+    #[RequiresPhpExtension('pcntl')]
+    #[RequiresPhpExtension('posix')]
+    public function testAProgramThatIgnoresTheRequestToStopIsKilledWhereNoSchedulerIsThereToKillIt(): void
+    {
+        $file = $this->file();
+        $root = dirname(__DIR__, 2);
+        $null = ['file', '/dev/null', 'r+'];
+
+        // A process of its own calling the executor, as a tick run from cron does: a SIGTERM
+        // ends it, and no scheduler above it kills what it leaves waiting.
+        $caller = proc_open(
+            [
+                PHP_BINARY,
+                $root . '/tests/Support/execute-program.php',
+                $root . '/vendor/autoload.php',
+                $root . '/tests/Support/ignore-termination.php',
+                $file,
+            ],
+            [$null, $null, $null],
+            $pipes,
+        );
+        $this->assertIsResource($caller);
+
+        $deadline = microtime(true) + 10;
+        while ('' === (string) file_get_contents($file) && microtime(true) < $deadline) {
+            usleep(10_000);
+        }
+
+        $program = (int) file_get_contents($file);
+        $this->assertGreaterThan(0, $program);
+
+        proc_terminate($caller, SIGTERM);
+
+        // The five seconds the program is given, and as many again for the caller to end.
+        $deadline = microtime(true) + 10;
+        do {
+            $status = proc_get_status($caller);
+            usleep(10_000);
+        } while ($status['running'] && microtime(true) < $deadline);
+
+        $deadline = microtime(true) + 5;
+        while (posix_kill($program, 0) && microtime(true) < $deadline) {
+            usleep(10_000);
+        }
+
+        $left = posix_kill($program, 0);
+
+        if ($left) {
+            posix_kill($program, SIGKILL);
+        }
+
+        if ($status['running']) {
+            proc_terminate($caller, SIGKILL);
+        }
+
+        proc_close($caller);
+
+        $this->assertFalse($status['running'], 'the caller was left waiting for a program that does not stop');
+        $this->assertTrue($status['signaled'], 'the caller ends the way it was asked to');
+        $this->assertSame(SIGTERM, $status['termsig']);
+        $this->assertFalse($left, 'the program outlived the caller that was asked to stop');
     }
 
     #[RequiresPhpExtension('pcntl')]
