@@ -48,6 +48,8 @@ final class TaskGenerator
     private readonly ScheduleOwnership $ownership;
     private bool $owned = false;
     private bool $fenced = false;
+    /** @var array{reclaimable: int, live: int, unknown: int, otherRevision: int}|null */
+    private ?array $foundOnTakeover = null;
     /** @var array<string, int> Task id to insertion index, ordering the runs of a shared due time. */
     private array $indices = [];
     /** @var array<string, string> Task id to the description of the task, for the revision. */
@@ -96,9 +98,17 @@ final class TaskGenerator
             return;
         }
 
+        $planning = $this->owned;
+
         try {
             if (!$this->ownLocked($now)) {
                 return;
+            }
+
+            // Taken on by this tick, so whatever is claimed was claimed by the process before
+            // this one. Read while the lock is held and before any of it is handed out again.
+            if (!$planning && $this->schedule->isStateful()) {
+                $this->foundOnTakeover = $this->checkpoint->unresolvedClaims($now, $this->schedule->getReclaimAfter());
             }
 
             $heap = $this->heap();
@@ -270,6 +280,21 @@ final class TaskGenerator
         // just given back in front of this scheduler too, rather than only in front of the next
         // process to read the state.
         $this->heap = null;
+    }
+
+    /**
+     * The claims this process found unresolved when a tick of it last took the schedule on,
+     * counted as {@see Checkpoint::unresolvedClaims()} counts them, and null once told. Taking
+     * a schedule over does not wait on any of them, so this is how what was found gets said.
+     *
+     * @return array{reclaimable: int, live: int, unknown: int, otherRevision: int}|null
+     */
+    public function claimsFoundOnTakeover(): ?array
+    {
+        $found = $this->foundOnTakeover;
+        $this->foundOnTakeover = null;
+
+        return $found;
     }
 
     /**

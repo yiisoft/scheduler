@@ -23,6 +23,7 @@ use Yiisoft\Scheduler\Handler\TaskHandlerInterface;
 use function array_key_exists;
 use function array_keys;
 use function array_slice;
+use function array_sum;
 use function array_map;
 use function cli_set_process_title;
 use function count;
@@ -360,6 +361,8 @@ final class Scheduler
                     // A task failure collected before it stays the one thrown.
                     $failure = $this->firstFailure($failure, $error);
                 }
+
+                $this->reportTakeover($generator);
             }
 
             if (null !== $failure) {
@@ -382,6 +385,8 @@ final class Scheduler
             } catch (Throwable $error) {
                 $failure = $this->firstFailure($failure, $error);
             }
+
+            $this->reportTakeover($generator);
         }
 
         // Draining the generators claimed every one of these runs, so a task that fails to start
@@ -436,6 +441,35 @@ final class Scheduler
         }
 
         return count($due);
+    }
+
+    /**
+     * Says what a tick that took a schedule on found claimed and unresolved, and what it did
+     * about each: nothing of it is waited for, and a run left unmade because it was admitted
+     * under another revision is not left unsaid.
+     */
+    private function reportTakeover(TaskGenerator $generator): void
+    {
+        $found = $generator->claimsFoundOnTakeover();
+
+        if (null === $found || 0 === array_sum($found)) {
+            return;
+        }
+
+        $message = 'Schedule {schedule} was taken on with claimed runs nobody resolved: {reclaimable} taken'
+            . ' back now, {live} left to a process that is still there, {unknown} left until the reclaim'
+            . ' window runs out, {otherRevision} admitted under another revision and left as they are.';
+        $context = ['schedule' => $generator->getSchedule()->getName()] + $found;
+
+        try {
+            if ($found['otherRevision'] > 0) {
+                $this->logger->warning($message, $context);
+            } else {
+                $this->logger->info($message, $context);
+            }
+        } catch (Throwable) {
+            // Nowhere left to say so, and no reason to fail a tick over.
+        }
     }
 
     /**

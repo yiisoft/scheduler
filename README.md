@@ -522,6 +522,19 @@ not wait for the processes holding them either. A claim is offered again once it
 proved gone or its reclaim window has run out, so the first tick the replacement plans picks up
 what the process before it left behind.
 
+That first tick sorts the claims it finds by what can be found out about the process holding
+each. The run of a process that is gone is taken back and made by that tick. The run of a
+process that is still there is left to it, and one whose process cannot be asked about is left
+alone too; both are taken back when the reclaim window runs out, as any claim is. A run
+admitted under another revision is left as it is, see
+[What became of a run](#what-became-of-a-run). When there was anything to sort, the scheduler
+logs how many runs went each way, as a warning when any was admitted under another revision and
+as an info message otherwise.
+
+What became of a run whose process outlived its planner and finished is not recorded by
+anyone: the planner that would have recorded it is gone. Its claim reads as the claim of a
+process that is gone, and the run is made again.
+
 A process takes a schedule on under one revision and is fenced when that changes under it,
 whether its own schedule gained a task or another process took the schedule over with a
 revision of its own. It plans nothing more, and `schedule:work` ends its loop rather than

@@ -7,6 +7,7 @@ namespace Yiisoft\Scheduler\Tests;
 use ArrayObject;
 use DateTimeImmutable;
 use PHPUnit\Framework\TestCase;
+use Psr\Log\LogLevel;
 use RuntimeException;
 use Throwable;
 use Yiisoft\Scheduler\Clock\SystemClock;
@@ -25,6 +26,7 @@ use Yiisoft\Scheduler\Lock\MutexLock;
 use Yiisoft\Scheduler\Tests\Support\CountingLock;
 use Yiisoft\Scheduler\Tests\Support\InMemoryCache;
 use Yiisoft\Scheduler\Tests\Support\InMemoryMutex;
+use Yiisoft\Scheduler\Tests\Support\RecordingLogger;
 use Yiisoft\Scheduler\TaskContext;
 use Yiisoft\Scheduler\TaskStatus;
 use Yiisoft\Scheduler\Tests\Support\TestClock;
@@ -32,13 +34,20 @@ use PHPUnit\Framework\Attributes\DataProvider;
 
 use function array_filter;
 use function array_map;
+use function array_slice;
+use function array_values;
 use function function_exists;
+use function getmypid;
 use function hash;
 use function in_array;
 use function is_array;
+use function sleep;
+use function sprintf;
+use function str_contains;
 
 use const SIG_DFL;
 use const SIGALRM;
+use const SIGKILL;
 
 /**
  * What a scheduler does about a schedule being one process's to plan.
@@ -818,6 +827,95 @@ final class ScheduleOwnerTest extends TestCase
     }
 
     /**
+     * The process that takes a schedule over sorts the runs the one before it left claimed by
+     * what it can find out about the process holding each, and waits for none of them: a run
+     * of a process that is gone is made at once, a day short of its reclaim window, and the
+     * others are left where they are and said to be.
+     */
+    public function testTakingAScheduleOverSortsTheRunsLeftClaimedWithoutWaitingForAnyOfThem(): void
+    {
+        $cache = new InMemoryCache();
+        $clock = new TestClock();
+        $log = self::log();
+        $logger = new RecordingLogger();
+        $gone = ProcessOwner::host() . '/' . $this->reapedPid();
+        $live = $this->sleepingPid();
+        $claimed = $clock->now();
+        $schedule = (new Schedule())->stateful($cache);
+
+        try {
+            $owners = [
+                'gone' => [$gone, null],
+                'live' => [ProcessOwner::host() . '/' . $live, null],
+                'unknown' => ['elsewhere/1', null],
+                'changed' => [$gone, 'another-revision'],
+            ];
+
+            $cache->set('yii_schedule_checkpoint_default', ['time' => $claimed->format('U.u')]);
+
+            foreach ($owners as $id => [$owner, $revision]) {
+                $schedule->task(RecurringTask::cron('* * * * *', static function () use ($log, $id): void {
+                    $log[] = $id;
+                })->withId($id));
+
+                $cache->set(
+                    'yii_schedule_checkpoint_' . hash('xxh3', 'default') . '_' . hash('xxh3', $id),
+                    ['time' => $claimed->format('U.u'), 'status' => 'claimed', 'owner' => $owner, 'at' => $claimed->format('U.u')]
+                    + (null === $revision ? [] : ['revision' => $revision]),
+                );
+            }
+
+            // The planner that claimed them was killed, and its record is all it left.
+            $this->plantOwner($cache, 'default', $gone, $claimed);
+            $clock->advance('+30 seconds');
+
+            $scheduler = new Scheduler([$schedule], new CallableTaskHandler(), $clock, null, $logger);
+
+            $this->assertSame(1, $scheduler->tick());
+            $this->assertSame(['gone'], $log->getArrayCopy());
+
+            foreach (['live', 'unknown', 'changed'] as $id) {
+                $this->assertSame(
+                    [TaskStatus::Claimed, $owners[$id][0]],
+                    array_slice($this->recordOf($cache, $id), 1, 2),
+                    sprintf('the run of "%s" is left to whoever holds it', $id),
+                );
+            }
+
+            $said = array_values(array_filter(
+                $logger->records,
+                static fn(array $record): bool => str_contains($record['message'], 'was taken on with claimed runs'),
+            ));
+
+            $this->assertCount(1, $said);
+            $this->assertSame(LogLevel::WARNING, $said[0]['level']);
+            $this->assertSame(
+                ['schedule' => 'default', 'reclaimable' => 1, 'live' => 1, 'unknown' => 1, 'otherRevision' => 1],
+                $said[0]['context'],
+            );
+        } finally {
+            posix_kill($live, SIGKILL);
+            pcntl_waitpid($live, $status);
+        }
+    }
+
+    public function testAScheduleTakenOnWithNothingLeftClaimedSaysNothing(): void
+    {
+        $cache = new InMemoryCache();
+        $clock = new TestClock();
+        $logger = new RecordingLogger();
+
+        $schedule = (new Schedule())->stateful($cache)->task(RecurringTask::cron('* * * * *', static fn() => null));
+        $scheduler = new Scheduler([$schedule], new CallableTaskHandler(), $clock, null, $logger);
+
+        $scheduler->tick();
+        $clock->advance('+1 minute');
+        $scheduler->tick();
+
+        $this->assertSame([], $logger->records);
+    }
+
+    /**
      * Which hold of the lock each read or write of the owner record and each write of the
      * record of a task is made in, from here on. A hold is numbered by how many times the lock
      * had been taken by then, and a touch outside any hold is numbered zero.
@@ -851,6 +949,49 @@ final class ScheduleOwnerTest extends TestCase
         );
 
         return $holds;
+    }
+
+    /**
+     * A pid of this host that is certainly not a process any more.
+     */
+    private function reapedPid(): int
+    {
+        if (!function_exists('pcntl_fork') || !function_exists('posix_kill')) {
+            $this->markTestSkipped('Asking about a process needs ext-pcntl and ext-posix.');
+        }
+
+        $pid = pcntl_fork();
+
+        if (0 === $pid) {
+            posix_kill((int) getmypid(), SIGKILL);
+        }
+
+        if (-1 === $pid) {
+            $this->markTestSkipped('This build of PHP cannot fork.');
+        }
+
+        pcntl_waitpid($pid, $status);
+
+        return $pid;
+    }
+
+    /**
+     * A pid of this host that is a process for as long as the test leaves it one.
+     */
+    private function sleepingPid(): int
+    {
+        $pid = pcntl_fork();
+
+        if (0 === $pid) {
+            sleep(60);
+            posix_kill((int) getmypid(), SIGKILL);
+        }
+
+        if (-1 === $pid) {
+            $this->markTestSkipped('This build of PHP cannot fork.');
+        }
+
+        return $pid;
     }
 
     /** What the claim of one run of a task says the run was admitted under. */

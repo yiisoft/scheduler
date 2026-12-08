@@ -430,6 +430,45 @@ final class Checkpoint
     }
 
     /**
+     * The claims nobody has resolved, counted by what a process taking the schedule over does
+     * about each. None of it waits for a process to end:
+     *
+     * - `reclaimable`: the process holding the run is gone, or its reclaim window has run out.
+     *   The run is handed out again by the tick that asks.
+     * - `live`: the process is known to be there. The run is left to it, and to the window.
+     * - `unknown`: the process cannot be asked about. The run is left to the window.
+     * - `otherRevision`: the run was admitted under another revision and is left as it is.
+     *
+     * A run that was given back is due, not unresolved, and is not counted.
+     *
+     * @return array{reclaimable: int, live: int, unknown: int, otherRevision: int}
+     */
+    public function unresolvedClaims(DateTimeImmutable $now, DateInterval $reclaimAfter): array
+    {
+        $found = ['reclaimable' => 0, 'live' => 0, 'unknown' => 0, 'otherRevision' => 0];
+
+        foreach ($this->claimedTasks as $taskId => $_) {
+            foreach ($this->records[$taskId][4] ?? [] as [$owner, $at, $admittedUnder]) {
+                if ('' === $owner) {
+                    continue;
+                }
+
+                if (!$this->isAdmittedUnderThisRevision($taskId, $admittedUnder)) {
+                    ++$found['otherRevision'];
+                } elseif (self::isClaimReclaimable($owner, $at, $now, $reclaimAfter)) {
+                    ++$found['reclaimable'];
+                } elseif (ProcessOwner::isLive($owner)) {
+                    ++$found['live'];
+                } else {
+                    ++$found['unknown'];
+                }
+            }
+        }
+
+        return $found;
+    }
+
+    /**
      * Records what became of a claimed run, if the state still holds this process's claim of it.
      *
      * An outcome arrives long after the claim was made, and by then the task may have been taken
