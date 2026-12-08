@@ -54,8 +54,9 @@ use const SIGTERM;
  * of the daemon, a tick run from cron or a call made by hand: the last two have no scheduler
  * above them to end the wait. Under the daemon a program that ignores SIGTERM is killed with
  * its task process as well: the scheduler signals the process group the task process makes
- * for itself. One started where the two extensions are missing, or on Windows, outlives its
- * task process.
+ * for itself, and goes on watching the group once the task process has ended, so what a
+ * program started is killed too. One started where the two extensions are missing, or on
+ * Windows, outlives its task process.
  *
  * There is no time limit on a run nobody asked to stop: how long a task may run is the
  * business of the scheduler that starts it rather than of this executor.

@@ -292,6 +292,55 @@ final class ExecutionTest extends TestCase
 
     #[RequiresPhpExtension('pcntl')]
     #[RequiresPhpExtension('posix')]
+    public function testWhatAProgramStartedDoesNotOutliveTheShutdownOnceItsTaskProcessHasEnded(): void
+    {
+        $file = $this->file();
+        $clock = new TestClock();
+        $support = dirname(__DIR__) . '/Support';
+
+        // The program ends of the SIGTERM and its task process with it, while the one the
+        // program started ignores the signal and is all that is left of the process group.
+        $schedule = (new Schedule())->task(
+            RecurringTask::cron('* * * * *', new ProcessCommand(
+                PHP_BINARY,
+                [$support . '/start-program.php', $support . '/ignore-termination.php', $file],
+            )),
+        );
+
+        $scheduler = new Scheduler([$schedule], new CommandTaskHandler(ExecutorMap::standard()), $clock);
+        $scheduler->tick();
+        $clock->advance('+1 minute');
+        $scheduler->tick(true);
+
+        $deadline = microtime(true) + 10;
+        while ('' === (string) file_get_contents($file) && microtime(true) < $deadline) {
+            usleep(10_000);
+        }
+
+        $started = (int) file_get_contents($file);
+        $this->assertGreaterThan(0, $started);
+
+        $scheduler->stop();
+        $scheduler->run(0.01);
+
+        $this->assertFalse($scheduler->hasRunningChildren());
+
+        $deadline = microtime(true) + 5;
+        while (posix_kill($started, 0) && microtime(true) < $deadline) {
+            usleep(10_000);
+        }
+
+        $left = posix_kill($started, 0);
+
+        if ($left) {
+            posix_kill($started, SIGKILL);
+        }
+
+        $this->assertFalse($left, 'what the program started outlived the shutdown');
+    }
+
+    #[RequiresPhpExtension('pcntl')]
+    #[RequiresPhpExtension('posix')]
     public function testAProgramIsStoppedWithTheTaskProcessThatStartedIt(): void
     {
         $file = $this->file();

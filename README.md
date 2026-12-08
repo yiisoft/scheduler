@@ -170,9 +170,11 @@ of. `schedule:work` shutting down signals the task processes it forked, and a ta
 passes the `SIGTERM` on to the program it started and ends once the program has. That needs
 `ext-pcntl` and `ext-posix`. A program that ignores `SIGTERM` is killed with its task process
 when the daemon resorts to `SIGKILL` after its five seconds: each task process is the leader of
-a process group of its own, and the daemon signals the group. A program started where those
-extensions are missing, or on Windows, is left running, so give a task there a program that can
-be left to finish.
+a process group of its own, and the daemon signals the group. The group is watched for those
+five seconds whether or not its task process is still there, so whatever a program started
+that is still running once the program and its task process have ended is killed as well. A
+program started where those extensions are missing, or on Windows, is left running, so give a
+task there a program that can be left to finish.
 
 The same holds without the daemon. A `schedule:run` started by cron, or any other process a
 `SIGTERM` would end, passes the signal on to the program it is waiting for, gives it five
@@ -306,8 +308,8 @@ A few things to know about the forked mode:
   `--max-processes` caps the total as well: once that many are running, the next due task
   waits for a slot instead of being started alongside them;
 - stopping the daemon asks the running tasks to stop with `SIGTERM` and waits five seconds for
-  them before resorting to `SIGKILL`. That needs `ext-posix`; without it they are left running,
-  to finish on their own.
+  them, and for whatever they started, before resorting to `SIGKILL`. That needs `ext-posix`;
+  without it they are left running, to finish on their own.
 
 `schedule:run` exits between runs, so a persisted checkpoint is the only way for it to tell
 which runs already happened: it requires a stateful schedule and reports an error without one.

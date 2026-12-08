@@ -993,7 +993,19 @@ final class Scheduler
     }
 
     /**
+     * Whether anything is left of the process group a task process made for itself.
+     */
+    private static function hasProcessGroup(int $pid): bool
+    {
+        return @posix_kill(-$pid, 0);
+    }
+
+    /**
      * The shutdown itself: SIGTERM, a grace period, then SIGKILL for whatever is left.
+     *
+     * A task process that ended is not the end of its process group: what it started may still
+     * be running, having ignored the SIGTERM or taking its time over it. The group is watched
+     * for the rest of the grace period, and killed with the others when that is over.
      */
     private function stopChildren(): void
     {
@@ -1018,6 +1030,8 @@ final class Scheduler
         $pending = array_keys($this->children);
         /** @var list<array{int, TaskContext, int|null}> $collected */
         $collected = [];
+        /** @var array<int, int> $groups The process groups of the children collected so far. */
+        $groups = [];
 
         while (true) {
             foreach ($pending as $index => $pid) {
@@ -1028,6 +1042,7 @@ final class Scheduler
                 if (0 !== $reaped) {
                     $child = $this->children[$pid] ?? null;
                     unset($this->children[$pid], $pending[$index]);
+                    $groups[$pid] = $pid;
 
                     if (null !== $child) {
                         $collected[] = [$pid, $child[1], $pid === $reaped ? $status : null];
@@ -1035,11 +1050,21 @@ final class Scheduler
                 }
             }
 
-            if ([] === $pending) {
+            foreach ($groups as $group) {
+                if (!self::hasProcessGroup($group)) {
+                    unset($groups[$group]);
+                }
+            }
+
+            if ([] === $pending && [] === $groups) {
                 break;
             }
 
             if (hrtime(true) >= $deadline) {
+                foreach ($groups as $group) {
+                    @posix_kill(-$group, SIGKILL);
+                }
+
                 foreach ($pending as $pid) {
                     self::signalChild($pid, SIGKILL);
                     // Just killed, so this returns at once; a signal interrupting it (-1)
