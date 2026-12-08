@@ -93,10 +93,13 @@ final class ExecutorMapTest extends TestCase
     public function testAClassRegisteredUnderAnotherSpellingOfItsNameIsStillFound(): void
     {
         $executor = $this->counting();
+        // Made first: a name in another case finds a class PHP already has, and is not
+        // something to load one by where file names are told apart by case.
+        $command = new CountingCommand();
 
         $this->assertSame(
             $executor,
-            (new ExecutorMap([strtolower(CountingCommand::class) => $executor]))->for(new CountingCommand()),
+            (new ExecutorMap([strtolower(CountingCommand::class) => $executor]))->for($command),
         );
         $this->assertSame(
             [CountingCommand::class],
