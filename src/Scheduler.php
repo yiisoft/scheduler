@@ -21,11 +21,13 @@ use Yiisoft\Scheduler\Handler\TaskHandlerInterface;
 use Yiisoft\Scheduler\Exception\InvalidWorkerEnvelopeException;
 use Yiisoft\Scheduler\Exception\WorkerLaunchException;
 use Yiisoft\Scheduler\Ledger\ExecutionOutcome;
-use Yiisoft\Scheduler\Ledger\ExecutionPhase;
 use Yiisoft\Scheduler\Ledger\ExecutionRecord;
+use Yiisoft\Scheduler\Ledger\InMemoryLedger;
 use Yiisoft\Scheduler\Ledger\LaunchFact;
 use Yiisoft\Scheduler\Ledger\LedgerCommandInterface;
 use Yiisoft\Scheduler\Ledger\ProcessObservation;
+use Yiisoft\Scheduler\Ledger\TransitionResult;
+use Yiisoft\Scheduler\Ledger\TransitionStatus;
 use Yiisoft\Scheduler\Worker\Worker;
 use Yiisoft\Scheduler\Worker\WorkerEnvelope;
 use Yiisoft\Scheduler\Worker\WorkerHandle;
@@ -149,21 +151,8 @@ final class Scheduler
             foreach ($this->generators as $generator) {
                 try {
                     foreach ($generator->getTasks() as $context => $task) {
-                        ++$count;
-
-                        try {
-                            $status = $this->runTask($task, $context);
-                        } catch (Throwable $error) {
-                            $status = TaskStatus::Failed;
-                            $failure = $this->firstFailure($failure, $error);
-                        }
-
-                        // Recorded after the run, so a checkpoint that cannot be written is
-                        // reported behind the task's own failure rather than instead of it.
-                        try {
-                            $this->resolve($context, $status);
-                        } catch (Throwable $error) {
-                            $failure = $this->firstFailure($failure, $error);
+                        if ($this->runInline($task, $context, $failure)) {
+                            ++$count;
                         }
                     }
                 } catch (Throwable $error) {
@@ -338,14 +327,16 @@ final class Scheduler
 
     /**
      * Collects the outcome of every finished worker, dispatching its post-run or failure event.
-     * Safe to call from a SIGCHLD handler.
+     *
+     * Call it from the main loop and not from a SIGCHLD handler. Collecting a worker writes to
+     * the ledger, and a signal lands wherever the loop happens to be: inside a ledger
+     * transaction it would start a second one on the same connection. A handler only has to
+     * wake the loop, which is what `schedule:work` does.
      *
      * Outside of run(), a failure that no listener ignored is thrown once the whole batch is
      * collected, so one broken task neither kills its siblings nor goes silently unnoticed.
      * Inside of run() nothing is thrown for it; it is logged as an error instead, the way an
-     * ignored failure is everywhere. A listener may still throw, though, and called from a
-     * signal handler that lands wherever the main loop happens to be, so the handler should
-     * catch it and let the loop finish instead of unwinding it from there.
+     * ignored failure is everywhere.
      */
     public function reapChildren(): void
     {
@@ -686,24 +677,20 @@ final class Scheduler
         $ledger = $generator->getSchedule()->getLedger();
         $execution = $generator->execution($context);
 
-        if (null === $ledger || null === $execution) {
+        // A worker reads the ledger from a process of its own, so one kept in this process's
+        // memory is one it would find empty, and it would refuse every run.
+        if (null === $ledger || null === $execution || $ledger instanceof InMemoryLedger) {
             $this->warnOnce(
                 'ledger:' . $context->scheduleName,
                 sprintf(
-                    'Running the tasks of schedule "%s" one after another: a worker process needs a ledger to'
-                    . ' check its run against, and the schedule has none.',
+                    'Running the tasks of schedule "%s" one after another: a worker process needs a ledger it'
+                    . ' can read from a process of its own to check its run against, and the schedule has %s.',
                     $context->scheduleName,
+                    null === $ledger ? 'none' : 'one kept in memory',
                 ),
             );
 
-            try {
-                $status = $this->runTask($task, $context);
-            } catch (Throwable $error) {
-                $status = TaskStatus::Failed;
-                $failure = $this->firstFailure($failure, $error);
-            }
-
-            $this->resolve($context, $status);
+            $this->runInline($task, $context, $failure);
 
             return;
         }
@@ -748,7 +735,26 @@ final class Scheduler
             return;
         }
 
-        if (!$this->beforeRun($task, $context)) {
+        try {
+            $proceed = $this->beforeRun($task, $context);
+        } catch (Throwable $error) {
+            // A listener failed with the run already claimed. No worker was started, and the
+            // record says so rather than staying claimed for a process that does not exist.
+            $failure = $this->firstFailure($failure, $error);
+
+            try {
+                $ledger->recordLaunch($identity, $execution->authority, LaunchFact::ProvenNotStarted, null, $this->clock->now());
+                $ledger->recordOutcome($identity, $execution->authority, ExecutionOutcome::Failed, $this->clock->now());
+                $this->resolve($context, TaskStatus::Failed);
+            } catch (Throwable $error) {
+                $failure = $this->firstFailure($failure, $error);
+            }
+
+            return;
+        }
+
+        if (!$proceed) {
+            $ledger->recordLaunch($identity, $execution->authority, LaunchFact::ProvenNotStarted, null, $this->clock->now());
             $ledger->recordOutcome($identity, $execution->authority, ExecutionOutcome::Cancelled, $this->clock->now());
             $this->resolve($context, TaskStatus::Cancelled);
 
@@ -800,7 +806,7 @@ final class Scheduler
 
         $this->children[$handle->pid] = [$task, $context, $handle, $launch->record];
 
-        $handle->send(WorkerEnvelope::forRecord($launch->record));
+        $handle->send(WorkerEnvelope::forRecord($launch->record, $context->triggeredAt->getTimezone()));
 
         try {
             $this->assignChildOwner($context, $handle->pid);
@@ -855,19 +861,131 @@ final class Scheduler
     }
 
     /**
-     * Records a run not started here, but only on a record nobody has claimed yet: an outcome
-     * written over a running attempt would stand, and its worker's would be refused.
+     * Records a run not started here, but only on a record this planner gets to claim first:
+     * an outcome written over an attempt another planner has claimed or launched since the
+     * record was read would stand, and its worker's would be refused.
      */
     private function decline(
         LedgerCommandInterface $ledger,
         ExecutionRecord $execution,
         ExecutionOutcome $outcome,
     ): void {
-        if (ExecutionPhase::Admitted !== $execution->phase) {
+        if (!$ledger->claim($execution->identity, $execution->authority, $this->clock->now())->isAccepted()) {
             return;
         }
 
         $ledger->recordOutcome($execution->identity, $execution->authority, $outcome, $this->clock->now());
+    }
+
+    /**
+     * Runs a task in this process and records what became of it, in the ledger where the
+     * schedule has one and then with the schedule.
+     *
+     * The occurrence is claimed first, so one another planner holds, or one the ledger already
+     * has an outcome for, is not run here. It is then said to have launched nothing, which is
+     * what keeps a run made here from being counted as a worker. The schedule moves past the
+     * occurrence only once the ledger has an outcome for it.
+     *
+     * @return bool Whether the task was run.
+     */
+    private function runInline(RecurringTask $task, TaskContext $context, ?Throwable &$failure): bool
+    {
+        $generator = $this->generators[$context->scheduleName];
+        $ledger = $generator->getSchedule()->getLedger();
+        $execution = null === $ledger ? null : $generator->execution($context);
+
+        if (null !== $ledger && null !== $execution) {
+            try {
+                $claim = $ledger->claim($execution->identity, $execution->authority, $this->clock->now());
+
+                if (!$claim->isAccepted()) {
+                    $this->logger->info(
+                        'Task {id} of schedule {schedule} is not run here: the ledger refused the claim ({status}).',
+                        ['id' => $context->taskId, 'schedule' => $context->scheduleName, 'status' => $claim->status->name],
+                    );
+
+                    $this->resolve($context, self::statusOf($claim->record?->outcome) ?? TaskStatus::Skipped);
+
+                    return false;
+                }
+
+                $ledger->recordLaunch(
+                    $execution->identity,
+                    $execution->authority,
+                    LaunchFact::ProvenNotStarted,
+                    null,
+                    $this->clock->now(),
+                );
+            } catch (Throwable $error) {
+                // Nothing was run and nothing decided, so the occurrence goes back.
+                $failure = $this->firstFailure($failure, $error);
+
+                try {
+                    $this->release($context);
+                } catch (Throwable $error) {
+                    $failure = $this->firstFailure($failure, $error);
+                }
+
+                return false;
+            }
+        }
+
+        try {
+            $status = $this->runTask($task, $context);
+        } catch (Throwable $error) {
+            $status = TaskStatus::Failed;
+            $failure = $this->firstFailure($failure, $error);
+        }
+
+        // Recorded after the run, so a record that cannot be written is reported behind the
+        // task's own failure rather than instead of it.
+        try {
+            if (null !== $ledger && null !== $execution) {
+                $written = $ledger->recordOutcome(
+                    $execution->identity,
+                    $execution->authority,
+                    self::outcomeOf($status),
+                    $this->clock->now(),
+                );
+
+                if (!$written->isAccepted() && TransitionStatus::AlreadyTerminal !== $written->status) {
+                    $this->logger->warning(
+                        'The ledger refused what became of task {id} of schedule {schedule} ({status}), so the'
+                        . ' schedule does not move past it.',
+                        ['id' => $context->taskId, 'schedule' => $context->scheduleName, 'status' => $written->status->name],
+                    );
+
+                    return true;
+                }
+            }
+
+            $this->resolve($context, $status);
+        } catch (Throwable $error) {
+            $failure = $this->firstFailure($failure, $error);
+        }
+
+        return true;
+    }
+
+    private static function outcomeOf(TaskStatus $status): ExecutionOutcome
+    {
+        return match ($status) {
+            TaskStatus::Done => ExecutionOutcome::Done,
+            TaskStatus::Skipped => ExecutionOutcome::Skipped,
+            TaskStatus::Cancelled => ExecutionOutcome::Cancelled,
+            default => ExecutionOutcome::Failed,
+        };
+    }
+
+    private static function statusOf(?ExecutionOutcome $outcome): ?TaskStatus
+    {
+        return match ($outcome) {
+            null => null,
+            ExecutionOutcome::Done => TaskStatus::Done,
+            ExecutionOutcome::Skipped => TaskStatus::Skipped,
+            ExecutionOutcome::Cancelled => TaskStatus::Cancelled,
+            ExecutionOutcome::Failed => TaskStatus::Failed,
+        };
     }
 
     /**
@@ -885,11 +1003,26 @@ final class Scheduler
         $failure = null;
 
         try {
-            $outcome = $this->releaseWorker($schedule, $execution, $observation);
+            $release = $this->releaseWorker($schedule, $execution, $observation);
         } catch (Throwable $error) {
-            $outcome = null;
+            $release = null;
             $failure = $error;
         }
+
+        if (TransitionStatus::StaleAuthority === $release?->status) {
+            // The execution was given to another attempt while this worker ran. What the
+            // record holds now is that attempt's, and it is not this worker's exit that
+            // settles it: no event is dispatched for it and the schedule is not moved.
+            $this->logger->warning(
+                'The worker of task {id} of schedule {schedule} ended after its run was given to another'
+                . ' attempt, which is the one that settles it.',
+                ['id' => $context->taskId, 'schedule' => $context->scheduleName],
+            );
+
+            return;
+        }
+
+        $outcome = $release?->record?->outcome;
 
         if (ExecutionOutcome::Done === $outcome) {
             try {
@@ -924,18 +1057,18 @@ final class Scheduler
         $this->reportFailure($task, $context, new RuntimeException(self::describeExit($outcome, $observation)), $failure);
     }
 
-    /** Releases the worker's process in the ledger and reads back the outcome. */
-    private function releaseWorker(Schedule $schedule, ExecutionRecord $execution, ProcessObservation $observation): ?ExecutionOutcome
+    /**
+     * Releases the worker's process in the ledger. The answer carries the record as it stands,
+     * and with it the outcome the worker recorded.
+     */
+    private function releaseWorker(Schedule $schedule, ExecutionRecord $execution, ProcessObservation $observation): ?TransitionResult
     {
-        $ledger = $schedule->getLedger();
-
-        if (null === $ledger) {
-            return null;
-        }
-
-        $ledger->releaseProcess($execution->identity, $execution->authority, $observation, $this->clock->now());
-
-        return $ledger->find($execution->identity)?->outcome;
+        return $schedule->getLedger()?->releaseProcess(
+            $execution->identity,
+            $execution->authority,
+            $observation,
+            $this->clock->now(),
+        );
     }
 
     private static function describeExit(?ExecutionOutcome $outcome, ProcessObservation $observation): string
@@ -1049,11 +1182,18 @@ final class Scheduler
         }
 
         try {
-            $outcome = $this->releaseWorker(
+            $release = $this->releaseWorker(
                 $this->generators[$context->scheduleName]->getSchedule(),
                 $execution,
                 $observation,
             );
+
+            // Given to another attempt meanwhile, which is then the one that settles it.
+            if (TransitionStatus::StaleAuthority === $release?->status) {
+                return $failure;
+            }
+
+            $outcome = $release?->record?->outcome;
 
             $this->resolve($context, ExecutionOutcome::Done === $outcome ? TaskStatus::Done : TaskStatus::Failed, $pid);
         } catch (Throwable $error) {

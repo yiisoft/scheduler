@@ -18,9 +18,12 @@ use Symfony\Component\Console\Output\OutputInterface;
 use Yiisoft\Queue\Message\GenericMessage;
 use Yiisoft\Queue\Message\MessageInterface;
 use Yiisoft\Queue\MessageStatus;
+use Yiisoft\Db\Sqlite\Connection;
+use Yiisoft\Db\Sqlite\Driver;
 use Yiisoft\Queue\QueueProducerInterface;
 use Yiisoft\Scheduler\Exception\LogicException;
 use Yiisoft\Scheduler\Exception\RuntimeException as SchedulerRuntimeException;
+use Yiisoft\Scheduler\Ledger\DbLedger;
 use Yiisoft\Scheduler\Ledger\InMemoryLedger;
 use Yiisoft\Scheduler\Ledger\LedgerCommandInterface;
 use Yiisoft\Scheduler\Handler\CallableTaskHandler;
@@ -129,10 +132,14 @@ final class ConfigTest extends TestCase
     public function testDueTasksGoToTheConfiguredWorkerCommand(): void
     {
         $clock = new TestClock();
+        $ledger = new DbLedger(new Connection(new Driver('sqlite::memory:')));
+        $ledger->createTable();
         $container = new StubContainer([
             ClockInterface::class => $clock,
             TaskHandlerInterface::class => new CallableTaskHandler(),
-            LedgerCommandInterface::class => new InMemoryLedger(),
+            // A ledger a worker could read from a process of its own. One kept in this
+            // process's memory would have the tasks run here instead.
+            LedgerCommandInterface::class => $ledger,
         ]);
 
         $ran = 0;

@@ -286,6 +286,24 @@ what the daemon reports once the worker is gone. The exit status is only evidenc
 process ended, so a worker that dies without recording an outcome is a failure, and its record
 stays open for recovery.
 
+The planner and its workers have to read one durable ledger. `InMemoryLedger` lives in the
+process that made it, so a worker would find it empty and refuse every run: a schedule given
+one has its tasks run one after another in the daemon instead, with a warning.
+
+A worker runs an occurrence only where the schedule it loads has the revision the occurrence
+was admitted under. Name the deployment with `$schedule->revision()` to make that mean the
+deployed code, rather than the task definitions the schedule can see of itself: see
+[the execution ledger](#the-execution-ledger).
+
+A task that runs in the daemon itself, because the tick was not concurrent or the schedule has
+no ledger a worker can read, is still recorded in the ledger where there is one: the occurrence
+is claimed, said to have launched no worker, and given its outcome, so nothing is left open for
+recovery and work the ledger already has an outcome for is not done a second time.
+
+`Scheduler::reapChildren()` writes to the ledger, so call it from the loop and not from a
+`SIGCHLD` handler, which could land inside a ledger transaction. `schedule:work` has its
+handler do no more than wake the loop.
+
 With the Yii configuration, register a ledger in the container and set the command:
 
 ```php

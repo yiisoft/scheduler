@@ -18,6 +18,7 @@ use Yiisoft\Scheduler\Handler\CallableTaskHandler;
 use Yiisoft\Scheduler\Ledger\DbLedger;
 use Yiisoft\Scheduler\Ledger\ExecutionIdentity;
 use Yiisoft\Scheduler\Ledger\ExecutionOutcome;
+use Yiisoft\Scheduler\Ledger\InMemoryLedger;
 use Yiisoft\Scheduler\Ledger\LaunchFact;
 use Yiisoft\Scheduler\RecurringTask;
 use Yiisoft\Scheduler\Schedule;
@@ -29,6 +30,7 @@ use Yiisoft\Scheduler\Tests\Support\WorkerFixture;
 use Yiisoft\Scheduler\Worker\WorkerLauncher;
 use DateTimeImmutable;
 
+use function chmod;
 use function dirname;
 use function exec;
 use function file;
@@ -691,6 +693,169 @@ final class WorkerProcessTest extends TestCase
         $this->assertSame(ExecutionOutcome::Done, $record->outcome);
         $this->assertTrue($record->holdsProcess());
         $this->assertSame($worker, $record->process?->pid);
+    }
+
+    public function testAListenerFailingAfterTheClaimLeavesNoClaimBehind(): void
+    {
+        $clock = new TestClock();
+        $scheduler = $this->scheduler('state', $clock);
+
+        foreach ($scheduler->getSchedules() as $schedule) {
+            $schedule->before(static function (): void {
+                throw new SchedulerRuntimeException('The listener failed.');
+            });
+        }
+
+        $scheduler->tick();
+        $clock->advance('+1 minute');
+
+        try {
+            $scheduler->tick(true);
+            $this->fail('The failure of the listener is the tick\'s to report.');
+        } catch (SchedulerRuntimeException $error) {
+            $this->assertSame('The listener failed.', $error->getMessage());
+        }
+
+        $record = $this->ledger()->find(new ExecutionIdentity('default', 'state', $clock->now()));
+
+        $this->assertFalse($scheduler->hasRunningChildren());
+        $this->assertNotNull($record);
+        $this->assertSame(LaunchFact::ProvenNotStarted, $record->launch);
+        $this->assertSame(ExecutionOutcome::Failed, $record->outcome);
+    }
+
+    public function testAWorkerWhoseRunWasGivenToAnotherAttemptSettlesNothing(): void
+    {
+        $clock = new TestClock();
+        $logger = $this->logger();
+        $dispatcher = $this->dispatcher();
+        $scheduler = $this->scheduler('blocking', $clock, $dispatcher, $logger);
+
+        $scheduler->tick();
+        $clock->advance('+1 minute');
+        $scheduler->tick(true);
+        $this->waitFor('runs');
+
+        // Recovery gives the execution to another attempt while the worker is still at it.
+        $identity = new ExecutionIdentity('default', 'blocking', $clock->now());
+        $record = $this->ledger()->find($identity);
+        $this->assertNotNull($record);
+        $this->assertTrue($this->ledger()->reauthorize($identity, $record->authority, $clock->now())->isAccepted());
+
+        file_put_contents("$this->dir/release", '1');
+        $this->drain($scheduler);
+
+        $this->assertSame([], $dispatcher->results);
+        $this->assertSame([], $dispatcher->failures);
+        $this->assertCount(1, $logger->warnings);
+        $this->assertStringContainsString('given to another attempt', $logger->warnings[0]);
+        $this->assertNull($this->ledger()->find($identity)?->outcome, 'the replacement is not written over');
+    }
+
+    public function testASkipIsNotWrittenOverARunAnotherPlannerHasClaimed(): void
+    {
+        $clock = new TestClock();
+        $scheduler = $this->scheduler('blocking', $clock);
+
+        $scheduler->tick();
+        $clock->advance('+1 minute');
+        $scheduler->tick(true);
+        $this->waitFor('runs');
+
+        // The next occurrence is due while the first still runs, and another planner has
+        // claimed it by the time this one comes to skip it.
+        $clock->advance('+1 minute');
+        $schedule = $scheduler->getSchedules()['default'];
+        $identity = new ExecutionIdentity('default', 'blocking', $clock->now());
+        $record = $this->ledger()->admit($identity, $schedule->getRevision(), $clock->now(), $clock->now()->modify('+1 hour'));
+        $this->ledger()->claim($identity, $record->authority, $clock->now());
+
+        $scheduler->tick(true);
+
+        file_put_contents("$this->dir/release", '1');
+        $this->drain($scheduler);
+
+        $this->assertNull($this->ledger()->find($identity)?->outcome);
+    }
+
+    public function testATaskRunHereIsSettledInTheLedgerWithoutCountingAsAWorker(): void
+    {
+        $clock = new TestClock();
+        $scheduler = $this->scheduler('state', $clock);
+
+        $scheduler->tick();
+        $clock->advance('+1 minute');
+
+        // Not concurrent, so the task runs in this process although the schedule has a ledger.
+        $this->assertSame(1, $scheduler->tick());
+
+        $record = $this->ledger()->find(new ExecutionIdentity('default', 'state', $clock->now()));
+
+        $this->assertNotNull($record);
+        $this->assertSame(ExecutionOutcome::Done, $record->outcome);
+        $this->assertSame(LaunchFact::ProvenNotStarted, $record->launch);
+        $this->assertFalse($record->holdsProcess());
+        $this->assertSame([], $this->ledger()->unresolved('default', 10));
+    }
+
+    public function testWorkTheLedgerSaysIsDoneIsNotDoneAgainHere(): void
+    {
+        $clock = new TestClock();
+        $scheduler = $this->scheduler('state', $clock);
+
+        $scheduler->tick();
+        $clock->advance('+1 minute');
+
+        // Made and written to the ledger by a tick that could not write the checkpoint after.
+        $schedule = $scheduler->getSchedules()['default'];
+        $identity = new ExecutionIdentity('default', 'state', $clock->now());
+        $record = $this->ledger()->admit($identity, $schedule->getRevision(), $clock->now(), $clock->now()->modify('+1 hour'));
+        $this->ledger()->claim($identity, $record->authority, $clock->now());
+        $this->ledger()->recordOutcome($identity, $record->authority, ExecutionOutcome::Done, $clock->now());
+
+        $this->assertSame(0, $scheduler->tick());
+        $this->assertSame(0, $scheduler->tick(), 'and the schedule has moved past it');
+    }
+
+    public function testALedgerKeptInMemoryHasItsTasksRunHere(): void
+    {
+        $clock = new TestClock();
+        $logger = $this->logger();
+        $ledger = new InMemoryLedger();
+        $schedule = WorkerFixture::schedule('state', $this->dir)->ledger($ledger)->stateful(new InMemoryCache());
+        $scheduler = new Scheduler([$schedule], new CallableTaskHandler(), $clock, null, $logger, $this->launcher('state'));
+
+        $scheduler->tick();
+        $clock->advance('+1 minute');
+        $scheduler->tick(true);
+
+        $this->assertFalse($scheduler->hasRunningChildren(), 'a worker would find the ledger empty');
+        $this->assertCount(1, $logger->warnings);
+        $this->assertStringContainsString('one kept in memory', $logger->warnings[0]);
+        $this->assertSame(
+            ExecutionOutcome::Done,
+            $ledger->find(new ExecutionIdentity('default', 'state', $clock->now()))?->outcome,
+        );
+    }
+
+    public function testARelativeWorkerProgramIsLookedForWhereTheWorkerIsStarted(): void
+    {
+        if ('Windows' === PHP_OS_FAMILY) {
+            $this->markTestSkipped('The program is a shell script.');
+        }
+
+        file_put_contents("$this->dir/worker.sh", "#!/bin/sh\nexit 0\n");
+        chmod("$this->dir/worker.sh", 0o755);
+
+        $handle = (new WorkerLauncher(['./worker.sh'], $this->dir))->launch();
+
+        $this->assertGreaterThan(0, $handle->pid);
+
+        $deadline = microtime(true) + 5;
+
+        while (null === $handle->poll() && microtime(true) < $deadline) {
+            usleep(10_000);
+        }
     }
 
     private function scheduler(

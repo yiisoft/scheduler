@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace Yiisoft\Scheduler\Worker;
 
 use Closure;
-use DateTimeZone;
 use Psr\Clock\ClockInterface;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
@@ -21,7 +20,6 @@ use Yiisoft\Scheduler\Schedule;
 use Yiisoft\Scheduler\TaskContext;
 
 use function cli_set_process_title;
-use function date_default_timezone_get;
 use function function_exists;
 use function getmypid;
 use function sprintf;
@@ -96,11 +94,11 @@ final class Worker
 
         self::name($envelope);
 
-        // The envelope's timestamp reads back in UTC; give the task the trigger's timezone.
-        $next = $task->getTrigger()->getNextRunDate($identity->occurrence);
-        $occurrence = $identity->occurrence->setTimezone(
-            $next?->getTimezone() ?? new DateTimeZone(date_default_timezone_get()),
-        );
+        // In the timezone it was admitted in, which the envelope carries: a trigger asked
+        // about a date in another one may answer with a different next run than the planner
+        // was given, or with the same one in a timezone the task was not written for.
+        $occurrence = $identity->occurrence;
+        $next = $task->getTrigger()->getNextRunDate($occurrence);
 
         $context = new TaskContext(
             $identity->source,

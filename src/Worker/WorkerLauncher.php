@@ -9,6 +9,8 @@ use Yiisoft\Scheduler\Exception\WorkerLaunchException;
 
 use function is_executable;
 use function is_resource;
+use function preg_match;
+use function rtrim;
 use function sprintf;
 use function str_contains;
 use function proc_get_status;
@@ -55,7 +57,13 @@ final class WorkerLauncher
         $program = $this->command[0];
 
         // Before PHP 8.4, proc_open() succeeds for a missing program and the child exits 127.
-        if (str_contains($program, '/') && !is_executable($program)) {
+        // A relative program is looked for where the worker is started, which is not where
+        // this process is when a working directory is given.
+        $path = null !== $this->workingDirectory && 1 !== preg_match('~^(?:[/\\\\]|[A-Za-z]:)~', $program)
+            ? rtrim($this->workingDirectory, '/\\') . '/' . $program
+            : $program;
+
+        if (str_contains($program, '/') && !is_executable($path)) {
             throw new WorkerLaunchException(sprintf('The worker program "%s" is not an executable file.', $program));
         }
 

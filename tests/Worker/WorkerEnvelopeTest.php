@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Yiisoft\Scheduler\Tests\Worker;
 
 use DateTimeImmutable;
+use DateTimeZone;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Yiisoft\Scheduler\Exception\InvalidWorkerEnvelopeException;
@@ -14,9 +15,12 @@ use Yiisoft\Scheduler\Worker\WorkerEnvelope;
 
 use function fopen;
 use function fwrite;
+use function json_decode;
 use function json_encode;
 use function rewind;
 use function str_repeat;
+
+use const JSON_THROW_ON_ERROR;
 
 final class WorkerEnvelopeTest extends TestCase
 {
@@ -31,6 +35,36 @@ final class WorkerEnvelopeTest extends TestCase
         $this->assertTrue($envelope->authority->equals($read->authority));
         // To the microsecond, as the trigger produced it.
         $this->assertSame('00:01:00.250000', $read->identity->occurrence->format('H:i:s.u'));
+    }
+
+    public function testEnvelopeCarriesTheTimezoneTheOccurrenceWasAdmittedIn(): void
+    {
+        $record = (new InMemoryLedger())->admit(
+            self::identity(),
+            'rev-1',
+            new DateTimeImmutable('2026-01-01 00:01:00+00:00'),
+            new DateTimeImmutable('2026-01-01 01:01:00+00:00'),
+        );
+
+        $read = WorkerEnvelope::decode(
+            WorkerEnvelope::forRecord($record, new DateTimeZone('Europe/Skopje'))->encode(),
+        );
+
+        $this->assertSame('Europe/Skopje', $read->identity->occurrence->getTimezone()->getName());
+        $this->assertEquals($record->identity->occurrence, $read->identity->occurrence, 'the same instant');
+        $this->assertTrue($read->authority->equals($record->authority));
+    }
+
+    public function testTimezonePhpDoesNotKnowIsRefused(): void
+    {
+        /** @var array<string, mixed> $data */
+        $data = json_decode($this->envelope()->encode(), true);
+        $data['timezone'] = 'Nowhere/Land';
+
+        $this->expectException(InvalidWorkerEnvelopeException::class);
+        $this->expectExceptionMessage('The timezone of a worker envelope must be one PHP knows.');
+
+        WorkerEnvelope::decode(json_encode($data, JSON_THROW_ON_ERROR));
     }
 
     public function testEnvelopeIsReadFromAStream(): void

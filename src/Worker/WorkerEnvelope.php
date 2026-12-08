@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace Yiisoft\Scheduler\Worker;
 
 use DateTimeImmutable;
+use DateTimeZone;
 use JsonException;
+use Throwable;
 use Yiisoft\Scheduler\Exception\InvalidWorkerEnvelopeException;
 use Yiisoft\Scheduler\Ledger\ExecutionAuthority;
 use Yiisoft\Scheduler\Ledger\ExecutionIdentity;
@@ -41,7 +43,7 @@ final class WorkerEnvelope
 
     private const VERSION = 1;
     private const MAX_FIELD_LENGTH = 255;
-    private const FIELDS = ['attempt', 'authority', 'occurrence', 'revision', 'source', 'task', 'v'];
+    private const FIELDS = ['attempt', 'authority', 'occurrence', 'revision', 'source', 'task', 'timezone', 'v'];
 
     /**
      * @param positive-int $attempt
@@ -59,10 +61,22 @@ final class WorkerEnvelope
      *
      * @throws InvalidWorkerEnvelopeException
      */
-    public static function forRecord(ExecutionRecord $record): self
+    public static function forRecord(ExecutionRecord $record, ?DateTimeZone $timezone = null): self
     {
+        $identity = $record->identity;
+
+        // The timezone the occurrence was admitted in, which a ledger need not have kept: the
+        // worker gives the task the same two dates the planner would have.
+        if (null !== $timezone) {
+            $identity = new ExecutionIdentity(
+                $identity->source,
+                $identity->taskId,
+                $identity->occurrence->setTimezone($timezone),
+            );
+        }
+
         return self::decode(
-            (new self($record->identity, $record->sourceRevision, $record->attempt, $record->authority))->encode(),
+            (new self($identity, $record->sourceRevision, $record->attempt, $record->authority))->encode(),
         );
     }
 
@@ -74,6 +88,7 @@ final class WorkerEnvelope
                 'source' => $this->identity->source,
                 'task' => $this->identity->taskId,
                 'occurrence' => $this->identity->occurrence->format('U.u'),
+                'timezone' => $this->identity->occurrence->getTimezone()->getName(),
                 'revision' => $this->sourceRevision,
                 'attempt' => $this->attempt,
                 'authority' => $this->authority->token,
@@ -171,7 +186,15 @@ final class WorkerEnvelope
             throw new InvalidWorkerEnvelopeException('The occurrence of a worker envelope must be a timestamp with microseconds.');
         }
 
-        $identity = new ExecutionIdentity($source, $task, $at);
+        try {
+            $timezone = new DateTimeZone(self::string($data, 'timezone'));
+        } catch (InvalidWorkerEnvelopeException $exception) {
+            throw $exception;
+        } catch (Throwable $exception) {
+            throw new InvalidWorkerEnvelopeException('The timezone of a worker envelope must be one PHP knows.', 0, $exception);
+        }
+
+        $identity = new ExecutionIdentity($source, $task, $at->setTimezone($timezone));
 
         $expected = ExecutionAuthority::forAttempt($identity, $attempt);
 

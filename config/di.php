@@ -9,6 +9,7 @@ use Psr\Log\LoggerInterface;
 use Psr\SimpleCache\CacheInterface;
 use Symfony\Component\Console\Application;
 use Yiisoft\Scheduler\Clock\SystemClock;
+use Yiisoft\Scheduler\Command\WorkerCommand;
 use Yiisoft\Scheduler\Handler\CallableTaskHandler;
 use Yiisoft\Scheduler\Handler\ConsoleTaskHandler;
 use Yiisoft\Scheduler\Handler\QueueTaskHandler;
@@ -59,6 +60,42 @@ return [
         }
 
         return $handler;
+    },
+
+    // Built from what gets the ledger, the schedule and the handler rather than from the
+    // scheduler: a worker reads its envelope and asks the ledger before any of the rest exists.
+    WorkerCommand::class => static function (ContainerInterface $container): WorkerCommand {
+        /** @var ClockInterface $clock */
+        $clock = $container->get(ClockInterface::class);
+        /** @var LoggerInterface|null $logger */
+        $logger = $container->has(LoggerInterface::class) ? $container->get(LoggerInterface::class) : null;
+
+        return new WorkerCommand(
+            static function () use ($container): ?LedgerCommandInterface {
+                /** @var mixed $ledger */
+                $ledger = $container->has(LedgerCommandInterface::class)
+                    ? $container->get(LedgerCommandInterface::class)
+                    : null;
+
+                return $ledger instanceof LedgerCommandInterface && $ledger instanceof LedgerQueryInterface
+                    ? $ledger
+                    : null;
+            },
+            static function (string $name) use ($container): ?Schedule {
+                /** @var Scheduler $scheduler */
+                $scheduler = $container->get(Scheduler::class);
+
+                return $scheduler->getSchedules()[$name] ?? null;
+            },
+            static function () use ($container): TaskHandlerInterface {
+                /** @var TaskHandlerInterface $handler */
+                $handler = $container->get(TaskHandlerInterface::class);
+
+                return $handler;
+            },
+            $clock,
+            $logger,
+        );
     },
 
     Scheduler::class => static function (ContainerInterface $container) use ($params): Scheduler {

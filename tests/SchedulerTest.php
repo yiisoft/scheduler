@@ -478,8 +478,8 @@ final class SchedulerTest extends TestCase
         $this->assertFalse($scheduler->hasRunningChildren());
         $this->assertSame([getmypid(), getmypid()], $pids);
         $this->assertSame(
-            ['Running the tasks of schedule "plain" one after another: a worker process needs a ledger to check its'
-                . ' run against, and the schedule has none.'],
+            ['Running the tasks of schedule "plain" one after another: a worker process needs a ledger it can read'
+                . ' from a process of its own to check its run against, and the schedule has none.'],
             $logger->warnings,
         );
     }
