@@ -31,6 +31,7 @@ use Yiisoft\Scheduler\Tests\Support\TestClock;
 use PHPUnit\Framework\Attributes\DataProvider;
 
 use function array_filter;
+use function array_map;
 use function function_exists;
 use function hash;
 use function in_array;
@@ -704,6 +705,119 @@ final class ScheduleOwnerTest extends TestCase
     }
 
     /**
+     * What a run was admitted under is written into its claim once, and nothing recorded about
+     * the run afterwards writes anything else there: not its start, not the child it is handed
+     * to, not a change of owner, and not the process that takes the run back.
+     */
+    public function testAClaimKeepsTheRevisionItsRunWasAdmittedUnder(): void
+    {
+        $cache = new InMemoryCache();
+        $clock = new TestClock();
+        $task = RecurringTask::cron('* * * * *', static fn() => null)->withId('report');
+        $schedule = static fn(): Schedule => (new Schedule())
+            ->stateful($cache)
+            ->revision('v1')
+            ->reclaimAfter(60)
+            ->task($task);
+        $admittedUnder = ScheduleOwnership::revisionOf(['revision', 'v1']);
+
+        $generator = new TaskGenerator($schedule(), $clock);
+        $this->drain($generator);
+        $clock->advance('+1 minute');
+        [$context] = $this->drain($generator);
+        $run = $context->triggeredAt->format('U.u');
+
+        $this->assertSame($admittedUnder, $this->admittedUnder($cache, 'report', $run));
+
+        $generator->markStarted($context);
+        $generator->assignChildOwner($context, 1);
+
+        $this->assertSame($admittedUnder, $this->admittedUnder($cache, 'report', $run));
+
+        // Past the reclaim window, the run is taken back by the process that took the schedule over.
+        $clock->advance('+90 seconds');
+        $replacement = new TaskGenerator($schedule(), $clock);
+
+        $this->assertContains($run, array_map(
+            static fn(TaskContext $offered): string => $offered->triggeredAt->format('U.u'),
+            $this->drain($replacement),
+        ));
+        $this->assertSame($admittedUnder, $this->admittedUnder($cache, 'report', $run));
+    }
+
+    /**
+     * A task named with withId() keeps its identifier, and with it its record, through a change
+     * of what it runs. The run its record holds was admitted under what it ran then, and a
+     * process that has something else under that identifier does not run it: the claim is left
+     * as it was found, and the task carries on from the runs after it.
+     */
+    public function testARunAdmittedUnderAnotherRevisionIsLeftAsItWasFound(): void
+    {
+        $cache = new InMemoryCache();
+        $clock = new TestClock();
+        $schedule = static fn(string $command): Schedule => (new Schedule())
+            ->stateful($cache)
+            ->reclaimAfter(60)
+            ->task(RecurringTask::cron('* * * * *', $command)->withId('report'));
+
+        $before = new TaskGenerator($schedule('report:daily'), $clock);
+        $this->drain($before);
+        $clock->advance('+1 minute');
+        [$context] = $this->drain($before);
+        $run = $context->triggeredAt->format('U.u');
+        $claim = $this->recordOf($cache, 'report')[4][$run] ?? null;
+
+        $this->assertNotNull($claim);
+
+        // The reclaim window has run out, so a process of the same revision would take the run back.
+        $clock->advance('+2 minutes');
+        $replacement = new TaskGenerator($schedule('report:weekly'), $clock);
+        $offered = array_map(
+            static fn(TaskContext $offered): string => $offered->triggeredAt->format('U.u'),
+            $this->drain($replacement),
+        );
+
+        $this->assertNotSame([], $offered, 'the runs since are the replacement\'s to plan');
+        $this->assertNotContains($run, $offered);
+        $this->assertEquals($claim, $this->recordOf($cache, 'report')[4][$run] ?? null);
+        $this->assertGreaterThan($clock->now(), $replacement->getNextRunDate(), 'and it is nothing to wake up for');
+
+        // The revision the run was admitted under is the one that takes it back.
+        $restored = new TaskGenerator($schedule('report:daily'), $clock);
+
+        $this->assertContains($run, array_map(
+            static fn(TaskContext $offered): string => $offered->triggeredAt->format('U.u'),
+            $this->drain($restored),
+        ));
+    }
+
+    /**
+     * A claim written before claims carried a revision says nothing about what it was admitted
+     * under, and is taken back by whichever revision finds it rather than never.
+     */
+    public function testAClaimWithNoRevisionIsTakenBackUnderAnyRevision(): void
+    {
+        $cache = new InMemoryCache();
+        $clock = new TestClock();
+        $task = RecurringTask::cron('* * * * *', 'report:daily')->withId('report');
+        $claimed = $clock->now();
+
+        $cache->set('yii_schedule_checkpoint_default', ['time' => $claimed->format('U.u')]);
+        $cache->set(
+            'yii_schedule_checkpoint_' . hash('xxh3', 'default') . '_' . hash('xxh3', 'report'),
+            ['time' => $claimed->format('U.u'), 'status' => 'claimed', 'owner' => 'elsewhere/1', 'at' => $claimed->format('U.u')],
+        );
+
+        $clock->advance('+90 seconds');
+        $generator = new TaskGenerator((new Schedule())->stateful($cache)->reclaimAfter(60)->task($task), $clock);
+
+        $this->assertContains($claimed->format('U.u'), array_map(
+            static fn(TaskContext $offered): string => $offered->triggeredAt->format('U.u'),
+            $this->drain($generator),
+        ));
+    }
+
+    /**
      * Which hold of the lock each read or write of the owner record and each write of the
      * record of a task is made in, from here on. A hold is numbered by how many times the lock
      * had been taken by then, and a touch outside any hold is numbered zero.
@@ -739,10 +853,16 @@ final class ScheduleOwnerTest extends TestCase
         return $holds;
     }
 
+    /** What the claim of one run of a task says the run was admitted under. */
+    private function admittedUnder(InMemoryCache $cache, string $taskId, string $run): ?string
+    {
+        return ($this->recordOf($cache, $taskId)[4][$run] ?? null)[2] ?? null;
+    }
+
     /**
      * The record of one task, as the checkpoint reads it back.
      *
-     * @return array{DateTimeImmutable, TaskStatus, string|null, DateTimeImmutable|null, array<string, array{string, DateTimeImmutable}>}
+     * @return array{DateTimeImmutable, TaskStatus, string|null, DateTimeImmutable|null, array<string, array{string, DateTimeImmutable, string|null}>}
      */
     private function recordOf(InMemoryCache $cache, string $taskId): array
     {

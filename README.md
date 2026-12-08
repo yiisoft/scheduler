@@ -272,6 +272,18 @@ out as well. A process being alive is no promise that the run is: a pid is given
 else once the process it belonged to is gone, and a claim waiting on one of those would stand
 forever.
 
+A claim also records what its run was admitted under: the trigger and the task to run of its
+task, or the `revision()` of the schedule where the application gave one. A claim is taken back
+only by a process that has the same. One whose task under that identifier runs something else,
+or on another trigger, or whose schedule was given another revision, leaves the claim exactly
+as it found it and plans the runs after it: the run is not made under a configuration it was
+not admitted under. It stays in the record, with its process, its moment and what it was
+admitted under, and is taken back if a process with that configuration plans the schedule
+again. Nothing else removes it. A deploy that adds, removes or changes some other task does not
+touch it, and neither does a change to the windows of the schedule. With `revision()` set to
+something that changes on every release, a run left claimed by a crash is therefore not made
+again by the release after it.
+
 ## Without a framework
 
 The core is a few objects with explicit dependencies, so an application that has no container,
@@ -401,7 +413,9 @@ foreach (['eu', 'us'] as $region) {
 ```
 
 An identifier is also what a checkpoint records a run under, so a task that is given one keeps
-its place in the schedule through any later change to its trigger or its target.
+its place in the schedule through any later change to its trigger or its target. A run that was
+claimed and never resolved before such a change is the exception, see
+[What became of a run](#what-became-of-a-run).
 
 ## Running on multiple servers
 

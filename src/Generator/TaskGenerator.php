@@ -52,6 +52,8 @@ final class TaskGenerator
     private array $indices = [];
     /** @var array<string, string> Task id to the description of the task, for the revision. */
     private array $descriptions = [];
+    /** @var array<string, string> Task id to the revision worked out from its description. */
+    private array $taskRevisions = [];
 
     public function __construct(
         private readonly Schedule $schedule,
@@ -90,7 +92,7 @@ final class TaskGenerator
         // The lock first, and who is planning asked under it: every run claimed below is then
         // claimed with the schedule still this process's, because taking a schedule over needs
         // the same lock.
-        if ($this->fenced || !$this->checkpoint->acquire($this->taskIds())) {
+        if ($this->fenced || !$this->checkpoint->acquire($this->taskIds(), $this->taskRevisions())) {
             return;
         }
 
@@ -182,7 +184,7 @@ final class TaskGenerator
      */
     public function getNextRunDate(): ?DateTimeImmutable
     {
-        if ($this->fenced || !$this->checkpoint->acquire($this->taskIds())) {
+        if ($this->fenced || !$this->checkpoint->acquire($this->taskIds(), $this->taskRevisions())) {
             return null;
         }
 
@@ -366,6 +368,40 @@ final class TaskGenerator
         }
 
         return ScheduleOwnership::revisionOf($parts);
+    }
+
+    /**
+     * What each task is claimed under, by its identifier: the revision a claim of one of its
+     * runs carries from then on.
+     *
+     * The revision the application gave the schedule, where it gave one: it has said that
+     * what was built from another is not the same, whatever the tasks look like. Otherwise
+     * the description of the task alone, and not the revision of the whole schedule, so that a
+     * run left behind by a crash is still due after a deploy that added or removed some other
+     * task, and is not after one that changed what this task runs or when.
+     *
+     * @return array<string, string>
+     */
+    private function taskRevisions(): array
+    {
+        if (!$this->schedule->isStateful()) {
+            return [];
+        }
+
+        $revision = $this->schedule->getRevision();
+        $revisions = [];
+
+        foreach ($this->schedule->tasks() as $task) {
+            $id = $task->getId();
+            $revisions[$id] = null !== $revision
+                ? ScheduleOwnership::revisionOf(['revision', $revision])
+                : $this->taskRevisions[$id] ??= ScheduleOwnership::revisionOf([
+                    'task',
+                    $this->descriptions[$id] ??= $task->getDescription(),
+                ]);
+        }
+
+        return $revisions;
     }
 
     /**

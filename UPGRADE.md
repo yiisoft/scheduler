@@ -39,6 +39,14 @@ application when you upgrade the package from one version to another.
   name does not find the old checkpoint and starts from now. Two schedules of one `Scheduler`
   whose names differ only in whitespace or case are now refused as one name registered twice.
 
+- A claimed run now records the trigger and the task to run it was claimed under, or the
+  `Schedule::revision()` where one is set, and is taken back only by a process that has the
+  same. A run left claimed by a process that died used to be made again by whatever the task of
+  that identifier had become. It is now left in the record, unmade, when a task named with
+  `RecurringTask::withId()` was given another trigger or another task to run, or when the
+  schedule was given another revision. Claims written before the upgrade carry nothing of the
+  kind and are taken back as before.
+
 - `Schedule::lock()` takes a `Yiisoft\Scheduler\Lock\LockInterface` rather than a
   `Yiisoft\Mutex\MutexInterface`, so a schedule can be locked without installing yiisoft/mutex.
   Wrap an existing mutex: `->lock(new MutexLock($mutex))`. `Schedule::getMutex()` is renamed to
