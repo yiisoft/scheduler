@@ -8,6 +8,7 @@ use DateInterval;
 use DateTimeImmutable;
 use Psr\SimpleCache\CacheInterface;
 use Yiisoft\Scheduler\Exception\LockTimeoutException;
+use Yiisoft\Scheduler\Exception\LogicException;
 use Yiisoft\Scheduler\Exception\RuntimeException;
 use Yiisoft\Scheduler\Lock\LockInterface;
 
@@ -45,13 +46,13 @@ use function trim;
  * a schedule over says nothing about the tasks a dead owner had started, which stay claimed
  * until the checkpoint hands them back.
  *
- * This is a contract between the processes reading one state, and it is exactly as exclusive as
- * the lock of the schedule makes it. With {@see Schedule::lock()} the read and the write that
- * settle an owner are one step. Without one they are two, and two processes starting at the same
- * moment can both find the schedule free; the record is read back to settle which of them it
- * names, which narrows that window rather than closing it. Proving that a process of another
- * host is gone is not something this can do either, so a window is what bounds the wait there.
- * Neither of those makes this failover between servers, which is a decision of its own.
+ * This is a contract between the processes reading one state, and the schedule lock is what
+ * makes it exclusive: the read and the write that settle an owner are made with the lock held,
+ * and so is every step that depends on the answer, see {@see whileLocked()}. A state is
+ * therefore not taken without a lock. {@see TaskGenerator} gives a schedule that has a state
+ * and no lock of its own one that holds between the processes of one host. Proving that a
+ * process of another host is gone is not something this can do, so a window is what bounds the
+ * wait there. None of this makes it failover between servers, which is a decision of its own.
  *
  * @internal
  *
@@ -78,11 +79,48 @@ final class ScheduleOwnership
      */
     private ?array $acquired = null;
 
+    /** Whether the caller is holding the schedule lock, see {@see whileLocked()}. */
+    private bool $locked = false;
+
     public function __construct(
         private readonly string $scheduleName,
         private readonly ?CacheInterface $state = null,
         private readonly ?LockInterface $lock = null,
-    ) {}
+    ) {
+        // Refused rather than run without one: PSR-16 cannot be asked to write a value only
+        // where it still holds the one that was read, so without a lock two processes starting
+        // at the same moment would both find the schedule free and both take it.
+        if (null !== $state && null === $lock) {
+            throw new LogicException(sprintf(
+                'Which process is planning schedule "%s" cannot be kept in a state without a lock.',
+                $scheduleName,
+            ));
+        }
+    }
+
+    /**
+     * Runs an operation for a caller that is already holding the schedule lock, so that what
+     * is asked of the ownership inside it does not take the lock a second time: a lock is not
+     * reentrant. This is how the answer to who is planning and the write that depends on it
+     * are made one step, with no moment between them for the schedule to change hands in.
+     *
+     * @template T
+     *
+     * @param callable(): T $operation
+     *
+     * @return T
+     */
+    public function whileLocked(callable $operation): mixed
+    {
+        $locked = $this->locked;
+        $this->locked = true;
+
+        try {
+            return $operation();
+        } finally {
+            $this->locked = $locked;
+        }
+    }
 
     /**
      * Takes the schedule on, or says who has it.
@@ -309,14 +347,11 @@ final class ScheduleOwnership
     }
 
     /**
-     * Writes this process in as the owner and reads the record back, which is what decides it.
+     * Writes this process in as the owner and reads the record back.
      *
-     * The read and the write are one step only as far as the schedule lock makes them one. A
-     * schedule without a lock has no way to make them one at all: PSR-16 cannot be asked to
-     * write a value only where it still holds the one that was read, so two processes starting
-     * at the same moment can both find the schedule free. Reading the record back settles which
-     * of them it names, and leaves a window only as wide as the gap between one process's write
-     * and the other's read. {@see Schedule::lock()} is what closes it.
+     * The schedule lock is held by now, so no other process is between its own read and write
+     * of the record. Reading it back is for the state rather than for another process: a
+     * state that did not keep what it was given must not leave this process planning.
      */
     private function takeOver(string $revision, DateTimeImmutable $now, string $since): OwnershipStatus
     {
@@ -463,7 +498,7 @@ final class ScheduleOwnership
      */
     private function exclusively(callable $operation): mixed
     {
-        if (null === $this->lock) {
+        if ($this->locked || null === $this->lock) {
             return $operation();
         }
 

@@ -21,6 +21,15 @@ application when you upgrade the package from one version to another.
   takeover is worth more than the certainty that the process is gone, keeping it longer than
   the slowest tick.
 
+- A stateful schedule with no `Schedule::lock()` is now locked by a file in the temporary
+  directory of the system, a `Yiisoft\Scheduler\Lock\FileLock` named after the schedule. It
+  used to run with no lock at all, and two processes of one host could be in the same tick at
+  once; the second now skips that tick, as it does under any other lock, and with `--sequential`
+  the lock is held for as long as the tasks of the tick take. A scheduler that cannot open the
+  file fails with a `RuntimeException`. Two applications on one host that keep states of their
+  own and share a schedule name share the file as well: give each a lock of its own, for
+  example `->lock(new FileLock($path))`. A schedule given a lock is unaffected.
+
 - The checkpoint of a schedule is kept under its name with surrounding and doubled whitespace
   taken out and in lower case, the same name its owner is found by. Nothing changes for a name
   already written that way, `default` included. A checkpoint written under any other spelling

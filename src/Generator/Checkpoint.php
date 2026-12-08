@@ -432,13 +432,16 @@ final class Checkpoint
      * resolved inside that, so the lock is taken here only when this process is not already
      * holding it: a lock is not reentrant and taking it twice would wait on this process.
      *
+     * Open to the generator as well, for a step that has to ask who is planning the schedule
+     * and act on the answer with nobody taking the schedule over in between.
+     *
      * @template T
      *
      * @param callable(): T $operation
      *
      * @return T
      */
-    private function exclusively(callable $operation): mixed
+    public function exclusively(callable $operation): mixed
     {
         if ($this->locked || null === $this->lock) {
             return $operation();

@@ -404,33 +404,17 @@ final class Scheduler
                     break;
                 }
 
-                // The schedule can change hands, or change under this process, while a run
-                // waits for a slot. What was worked out from the schedule it was is given back
-                // rather than started, the same as a run whose claim was taken over below.
-                if (!$this->generators[$context->scheduleName]->stillOurs()) {
-                    $this->logger->warning(
-                        'Task {task} is given back: schedule {schedule} is no longer this'
-                        . ' process\'s to plan.',
-                        ['task' => $context->taskId, 'schedule' => $context->scheduleName],
-                    );
-
-                    try {
-                        $this->release($context);
-                    } catch (Throwable $error) {
-                        $failure = $this->firstFailure($failure, $error);
-                    }
-
-                    continue;
-                }
-
                 // The claim was made as the generator was drained; the wait above must not
                 // count against the window that decides when another process may take the run.
                 // A wait that outlasted the claim is also how the run stops being this
                 // process's to start, and starting it then would be the second time it ran.
+                // The schedule can change hands, or change under this process, during the same
+                // wait: that is asked in the same step, and the run is then given back.
                 if (!$this->markStarted($context)) {
                     $this->logger->warning(
-                        'Task {task} of schedule {schedule} was taken over while it waited for a'
-                        . ' process slot, so it is not started here.',
+                        'Task {task} of schedule {schedule} is not started here: the run was taken'
+                        . ' over, or the schedule stopped being this process\'s to plan, while it'
+                        . ' waited for a process slot.',
                         ['task' => $context->taskId, 'schedule' => $context->scheduleName],
                     );
 

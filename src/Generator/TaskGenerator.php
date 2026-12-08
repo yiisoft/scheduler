@@ -7,6 +7,7 @@ namespace Yiisoft\Scheduler\Generator;
 use DateTimeImmutable;
 use Psr\Clock\ClockInterface;
 use Yiisoft\Scheduler\Exception\LogicException;
+use Yiisoft\Scheduler\Lock\FileLock;
 use Yiisoft\Scheduler\RecurringTask;
 use Yiisoft\Scheduler\Schedule;
 use Yiisoft\Scheduler\TaskContext;
@@ -56,8 +57,20 @@ final class TaskGenerator
         private readonly Schedule $schedule,
         private readonly ClockInterface $clock,
     ) {
-        $this->checkpoint = new Checkpoint($schedule->getName(), $schedule->getState(), $schedule->getLock());
-        $this->ownership = new ScheduleOwnership($schedule->getName(), $schedule->getState(), $schedule->getLock());
+        $lock = $schedule->getLock();
+
+        // Who is planning a schedule is settled by a read and a write of its state, which only
+        // a lock makes one step. A schedule with a state and no lock of its own is given one
+        // that holds between the processes of this host, which is as far as the ownership of a
+        // schedule goes anyway. Named after the schedule alone, because a state has no name to
+        // add: two applications of one host that keep states of their own under one schedule
+        // name take turns at this lock, and are told apart by a lock() of their own.
+        if (null === $lock && $schedule->isStateful()) {
+            $lock = FileLock::inTemporaryDirectory(ScheduleOwnership::keyFor($schedule->getName()));
+        }
+
+        $this->checkpoint = new Checkpoint($schedule->getName(), $schedule->getState(), $lock);
+        $this->ownership = new ScheduleOwnership($schedule->getName(), $schedule->getState(), $lock);
     }
 
     public function getSchedule(): Schedule
@@ -74,11 +87,18 @@ final class TaskGenerator
     {
         $now = $this->clock->now();
 
-        if (!$this->own($now) || !$this->checkpoint->acquire($this->taskIds())) {
+        // The lock first, and who is planning asked under it: every run claimed below is then
+        // claimed with the schedule still this process's, because taking a schedule over needs
+        // the same lock.
+        if ($this->fenced || !$this->checkpoint->acquire($this->taskIds())) {
             return;
         }
 
         try {
+            if (!$this->ownLocked($now)) {
+                return;
+            }
+
             $heap = $this->heap();
             /** @var array<string, int> $walked How far this tick has gone into each backlog. */
             $walked = [];
@@ -157,11 +177,15 @@ final class TaskGenerator
      */
     public function getNextRunDate(): ?DateTimeImmutable
     {
-        if (!$this->own($this->clock->now()) || !$this->checkpoint->acquire($this->taskIds())) {
+        if ($this->fenced || !$this->checkpoint->acquire($this->taskIds())) {
             return null;
         }
 
         try {
+            if (!$this->ownLocked($this->clock->now())) {
+                return null;
+            }
+
             $heap = $this->heap();
             $next = $heap->isEmpty() ? null : $heap->top()[0];
             $reclaim = $this->checkpoint->nextReclaimDate($this->clock->now(), $this->schedule->getReclaimAfter());
@@ -186,11 +210,28 @@ final class TaskGenerator
      * Restarts the reclaim window of a claimed run at the moment the run actually begins, for a
      * consumer that starts a run later than it took it.
      *
+     * A run claimed as the generator was drained may wait for a process slot, and the schedule
+     * can change hands or change under this process while it waits. Whether it is still this
+     * process's to plan is asked again here, under the lock the claim is then written under, so
+     * there is no moment between the answer and the start for another process to take the
+     * schedule over in. A run of a schedule that is no longer this process's is given back
+     * rather than started.
+     *
      * @return bool Whether the run is still this process's to start.
      */
     public function markStarted(TaskContext $context): bool
     {
-        return $this->checkpoint->markStarted($context->taskId, $context->triggeredAt, $this->clock->now());
+        return $this->checkpoint->exclusively(function () use ($context): bool {
+            $now = $this->clock->now();
+
+            if (!$this->ownLocked($now)) {
+                $this->release($context);
+
+                return false;
+            }
+
+            return $this->checkpoint->markStarted($context->taskId, $context->triggeredAt, $now);
+        });
     }
 
     /**
@@ -237,18 +278,6 @@ final class TaskGenerator
     }
 
     /**
-     * Whether the schedule is still this process's to plan, asked again rather than remembered.
-     *
-     * A run claimed as the generator was drained may then wait for a process slot, and the
-     * schedule can change hands or change under this process while it waits. What was claimed
-     * is given back rather than started once it has.
-     */
-    public function stillOurs(): bool
-    {
-        return $this->own($this->clock->now());
-    }
-
-    /**
      * Whether the schedule has changed under this process since it took it on. Nothing more is
      * planned once it has: what this process worked out came from a schedule the records no
      * longer belong to.
@@ -263,8 +292,15 @@ final class TaskGenerator
      * saying so where it is still held.
      *
      * Asked before anything is planned, admitted or taken back, so that a second process
-     * started against one schedule plans nothing rather than every other tick of it.
+     * started against one schedule plans nothing rather than every other tick of it. Asked by
+     * a caller holding the schedule lock, which is what keeps the answer true for as long as
+     * it is acted on.
      */
+    private function ownLocked(DateTimeImmutable $now): bool
+    {
+        return $this->ownership->whileLocked(fn(): bool => $this->own($now));
+    }
+
     private function own(DateTimeImmutable $now): bool
     {
         if ($this->fenced) {

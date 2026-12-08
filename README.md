@@ -419,8 +419,9 @@ to be shared between the servers:
   nobody covered instead of re-running them.
 
 The bundled configuration wires the checkpoint cache automatically as soon as the application
-has a PSR-16 cache; the lock is opt-in — add `->lock(new MutexLock($mutex))` as shown
-above. With both in place a due run is handed out to one server only, and no single server
+has a PSR-16 cache; the shared lock is opt-in — add `->lock(new MutexLock($mutex))` as shown
+above. The lock a schedule is given without it is a file of the server it runs on, and keeps
+nothing apart between servers. With both in place a due run is handed out to one server only, and no single server
 going down stops the schedule.
 
 That holds while a run finishes inside its reclaim window, a day by default. A run still going
@@ -466,13 +467,35 @@ Whether a process is still there is asked of its pid, and a pid is given to some
 the process it belonged to is gone. A record left by a killed planner whose pid has since gone
 to another process reads as a planner that is still there, and stands until that process ends.
 
-This is a contract between the processes reading one state, and it is as exclusive as the lock
-of the schedule makes it. With `lock()` the read and the write that settle an owner are one
-step. Without one they are two, and two processes starting at the same moment can both find the
-schedule free; the record is read back to settle which of them it names, which narrows that
-window rather than closing it. Nor does any of it make this failover between servers: a process
-on another host cannot be asked about at all, so a schedule held there is waited out rather than
-recovered, and coordinating planners across servers is a decision of its own.
+This is a contract between the processes reading one state, and the lock of the schedule is
+what makes it exclusive. The read and the write that settle an owner are made with the lock
+held, so two processes starting at the same moment cannot both find the schedule free. The
+runs of a tick are claimed, and a run that waited for a process slot is started, in the same
+hold of the lock the schedule was found to be this process's in, so it cannot change hands
+between the answer and the step that depends on it.
+
+A schedule with a state and no `lock()` of its own is given a `FileLock` on a file in the
+temporary directory of the system, named after the schedule. That holds between the processes
+of one host that read the same temporary directory, and a scheduler that cannot open the file
+fails rather than run without it. Give the schedule a lock of its own where that is not the
+scope you mean:
+
+```php
+use Yiisoft\Scheduler\Lock\FileLock;
+
+$schedule->lock(new FileLock('/var/run/app/schedule.lock'));
+```
+
+- two applications on one host that keep states of their own and both name a schedule `default`
+  share the file, and each skips a tick the other is in the middle of;
+- processes with temporary directories of their own, such as systemd units with `PrivateTmp=`,
+  do not share it, and need a path both can reach;
+- servers sharing one state need a shared lock, as in
+  [Running on multiple servers](#running-on-multiple-servers).
+
+None of it makes this failover between servers: a process on another host cannot be asked
+about at all, so a schedule held there is waited out rather than recovered, and coordinating
+planners across servers is a decision of its own.
 
 Which process plans the schedule is not which process holds a run. Taking a schedule over says
 nothing about the runs the process before it had started: those stay claimed under the reclaim

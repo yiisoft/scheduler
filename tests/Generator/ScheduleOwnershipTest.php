@@ -7,10 +7,14 @@ namespace Yiisoft\Scheduler\Tests\Generator;
 use DateInterval;
 use DateTimeImmutable;
 use PHPUnit\Framework\TestCase;
+use Yiisoft\Scheduler\Exception\LogicException;
 use Yiisoft\Scheduler\Generator\OwnershipStatus;
 use Yiisoft\Scheduler\Generator\ProcessOwner;
 use Yiisoft\Scheduler\Generator\ScheduleOwnership;
+use Yiisoft\Scheduler\Lock\MutexLock;
+use Yiisoft\Scheduler\Tests\Support\CountingLock;
 use Yiisoft\Scheduler\Tests\Support\InMemoryCache;
+use Yiisoft\Scheduler\Tests\Support\InMemoryMutex;
 
 use function function_exists;
 use function is_array;
@@ -31,7 +35,7 @@ final class ScheduleOwnershipTest extends TestCase
     public function testAFreeScheduleIsTakenOn(): void
     {
         $cache = new InMemoryCache();
-        $ownership = new ScheduleOwnership('default', $cache);
+        $ownership = new ScheduleOwnership('default', $cache, new MutexLock(new InMemoryMutex()));
 
         $this->assertSame(OwnershipStatus::Held, $ownership->acquire('rev-1', $this->at(), $this->window()));
         $this->assertSame(ProcessOwner::current(), $ownership->holder());
@@ -42,7 +46,7 @@ final class ScheduleOwnershipTest extends TestCase
         $cache = new InMemoryCache();
         $this->plantOwner($cache, 'default', 'elsewhere/1', 'rev-1', $this->at());
 
-        $ownership = new ScheduleOwnership('default', $cache);
+        $ownership = new ScheduleOwnership('default', $cache, new MutexLock(new InMemoryMutex()));
 
         $this->assertSame(OwnershipStatus::Taken, $ownership->acquire('rev-1', $this->at(), $this->window()));
         $this->assertSame('elsewhere/1', $ownership->holder());
@@ -53,7 +57,7 @@ final class ScheduleOwnershipTest extends TestCase
         $cache = new InMemoryCache();
         $this->plantOwner($cache, 'reports', 'elsewhere/1', 'rev-1', $this->at());
 
-        $ownership = new ScheduleOwnership('invoices', $cache);
+        $ownership = new ScheduleOwnership('invoices', $cache, new MutexLock(new InMemoryMutex()));
 
         $this->assertSame(OwnershipStatus::Held, $ownership->acquire('rev-1', $this->at(), $this->window()));
     }
@@ -70,7 +74,7 @@ final class ScheduleOwnershipTest extends TestCase
         foreach ([' default ', 'Default', "default\n"] as $spelling) {
             $this->assertSame(
                 OwnershipStatus::Taken,
-                (new ScheduleOwnership($spelling, $cache))->acquire('rev-1', $this->at(), $this->window()),
+                (new ScheduleOwnership($spelling, $cache, new MutexLock(new InMemoryMutex())))->acquire('rev-1', $this->at(), $this->window()),
                 sprintf('"%s" is the schedule named "default"', $spelling),
             );
         }
@@ -81,7 +85,7 @@ final class ScheduleOwnershipTest extends TestCase
         $cache = new InMemoryCache();
         $this->plantOwner($cache, 'default', 'elsewhere/1', 'rev-1', $this->at());
 
-        $ownership = new ScheduleOwnership('default reports', $cache);
+        $ownership = new ScheduleOwnership('default reports', $cache, new MutexLock(new InMemoryMutex()));
 
         $this->assertSame(OwnershipStatus::Held, $ownership->acquire('rev-1', $this->at(), $this->window()));
     }
@@ -89,7 +93,7 @@ final class ScheduleOwnershipTest extends TestCase
     public function testAScheduleHandedBackIsFreeForTheNextProcess(): void
     {
         $cache = new InMemoryCache();
-        $ownership = new ScheduleOwnership('default', $cache);
+        $ownership = new ScheduleOwnership('default', $cache, new MutexLock(new InMemoryMutex()));
 
         $ownership->acquire('rev-1', $this->at(), $this->window());
         $ownership->release();
@@ -97,7 +101,7 @@ final class ScheduleOwnershipTest extends TestCase
         $this->assertNull($ownership->holder());
         $this->assertSame(
             OwnershipStatus::Held,
-            (new ScheduleOwnership('default', $cache))->acquire('rev-1', $this->at(), $this->window()),
+            (new ScheduleOwnership('default', $cache, new MutexLock(new InMemoryMutex())))->acquire('rev-1', $this->at(), $this->window()),
         );
     }
 
@@ -110,7 +114,7 @@ final class ScheduleOwnershipTest extends TestCase
         $cache = new InMemoryCache();
         $this->plantOwner($cache, 'default', 'elsewhere/1', 'rev-1', $this->at());
 
-        $ownership = new ScheduleOwnership('default', $cache);
+        $ownership = new ScheduleOwnership('default', $cache, new MutexLock(new InMemoryMutex()));
         $window = new DateInterval('PT1M');
 
         $this->assertSame(OwnershipStatus::Taken, $ownership->acquire('rev-1', $this->at('+59 seconds'), $window));
@@ -128,7 +132,7 @@ final class ScheduleOwnershipTest extends TestCase
         $gone = $this->reapedPid();
         $this->plantOwner($cache, 'default', ProcessOwner::host() . '/' . $gone, 'rev-1', $this->at());
 
-        $ownership = new ScheduleOwnership('default', $cache);
+        $ownership = new ScheduleOwnership('default', $cache, new MutexLock(new InMemoryMutex()));
 
         $this->assertSame(OwnershipStatus::Held, $ownership->acquire('rev-1', $this->at(), $this->window()));
     }
@@ -145,7 +149,7 @@ final class ScheduleOwnershipTest extends TestCase
         try {
             $this->plantOwner($cache, 'default', ProcessOwner::host() . '/' . $live, 'rev-1', $this->at());
 
-            $ownership = new ScheduleOwnership('default', $cache);
+            $ownership = new ScheduleOwnership('default', $cache, new MutexLock(new InMemoryMutex()));
             $window = new DateInterval('PT1M');
 
             $this->assertSame(OwnershipStatus::Taken, $ownership->acquire('rev-1', $this->at('+1 hour'), $window));
@@ -162,7 +166,7 @@ final class ScheduleOwnershipTest extends TestCase
     public function testTheOwnerSaysWhenItHasToBeHeardFromAgain(): void
     {
         $cache = new InMemoryCache();
-        $ownership = new ScheduleOwnership('default', $cache);
+        $ownership = new ScheduleOwnership('default', $cache, new MutexLock(new InMemoryMutex()));
         $window = new DateInterval('PT1M');
 
         $this->assertNull($ownership->renewAt($window));
@@ -185,7 +189,7 @@ final class ScheduleOwnershipTest extends TestCase
         $cache = new InMemoryCache();
         $this->plantOwner($cache, 'default', 'elsewhere/1', 'rev-1', $this->at());
 
-        $ownership = new ScheduleOwnership('default', $cache);
+        $ownership = new ScheduleOwnership('default', $cache, new MutexLock(new InMemoryMutex()));
 
         $this->assertSame(OwnershipStatus::Taken, $ownership->acquire('rev-1', $this->at(), $this->window()));
 
@@ -198,7 +202,7 @@ final class ScheduleOwnershipTest extends TestCase
     public function testTasksChangingUnderAnOwnerFenceIt(): void
     {
         $cache = new InMemoryCache();
-        $ownership = new ScheduleOwnership('default', $cache);
+        $ownership = new ScheduleOwnership('default', $cache, new MutexLock(new InMemoryMutex()));
 
         $ownership->acquire('rev-1', $this->at(), $this->window());
 
@@ -208,7 +212,7 @@ final class ScheduleOwnershipTest extends TestCase
     public function testAReplacementPlanningOtherTasksFencesTheOneBeforeIt(): void
     {
         $cache = new InMemoryCache();
-        $ownership = new ScheduleOwnership('default', $cache);
+        $ownership = new ScheduleOwnership('default', $cache, new MutexLock(new InMemoryMutex()));
 
         $ownership->acquire('rev-1', $this->at(), $this->window());
 
@@ -221,7 +225,7 @@ final class ScheduleOwnershipTest extends TestCase
     public function testAnOwnerFencedOnceStaysFenced(): void
     {
         $cache = new InMemoryCache();
-        $ownership = new ScheduleOwnership('default', $cache);
+        $ownership = new ScheduleOwnership('default', $cache, new MutexLock(new InMemoryMutex()));
 
         $ownership->acquire('rev-1', $this->at(), $this->window());
         $ownership->keep('rev-2', $this->at('+1 minute'), $this->window());
@@ -237,7 +241,7 @@ final class ScheduleOwnershipTest extends TestCase
     public function testAnOwnerFencedByItsOwnTasksStillHandsTheScheduleBack(): void
     {
         $cache = new InMemoryCache();
-        $ownership = new ScheduleOwnership('default', $cache);
+        $ownership = new ScheduleOwnership('default', $cache, new MutexLock(new InMemoryMutex()));
 
         $ownership->acquire('rev-1', $this->at(), $this->window());
         $ownership->keep('rev-2', $this->at('+1 minute'), $this->window());
@@ -249,13 +253,13 @@ final class ScheduleOwnershipTest extends TestCase
     public function testAFencedOwnerLeavesTheRecordOfItsReplacementAlone(): void
     {
         $cache = new InMemoryCache();
-        $ownership = new ScheduleOwnership('default', $cache);
+        $ownership = new ScheduleOwnership('default', $cache, new MutexLock(new InMemoryMutex()));
 
         $ownership->acquire('rev-1', $this->at(), $this->window());
         $ownership->keep('rev-2', $this->at('+1 minute'), $this->window());
 
         // Another planner of this process took the schedule over with the tasks as they are now.
-        $replacement = new ScheduleOwnership('default', $cache);
+        $replacement = new ScheduleOwnership('default', $cache, new MutexLock(new InMemoryMutex()));
         $replacement->acquire('rev-2', $this->at('+1 minute'), $this->window());
 
         $ownership->release();
@@ -267,7 +271,7 @@ final class ScheduleOwnershipTest extends TestCase
     public function testAnOwnerTakenOverByAProcessPlanningTheSameTasksPlansNothing(): void
     {
         $cache = new InMemoryCache();
-        $ownership = new ScheduleOwnership('default', $cache);
+        $ownership = new ScheduleOwnership('default', $cache, new MutexLock(new InMemoryMutex()));
 
         $ownership->acquire('rev-1', $this->at(), $this->window());
         $this->plantOwner($cache, 'default', 'elsewhere/1', 'rev-1', $this->at('+1 minute'));
@@ -278,7 +282,7 @@ final class ScheduleOwnershipTest extends TestCase
     public function testTheOwnerIsSaidToBeThereAgainOnlyOnceTheWindowIsHalfSpent(): void
     {
         $cache = new InMemoryCache();
-        $ownership = new ScheduleOwnership('default', $cache);
+        $ownership = new ScheduleOwnership('default', $cache, new MutexLock(new InMemoryMutex()));
         $window = new DateInterval('PT1M');
 
         $ownership->acquire('rev-1', $this->at(), $window);
@@ -300,9 +304,50 @@ final class ScheduleOwnershipTest extends TestCase
         $cache = new InMemoryCache();
         $cache->set(ScheduleOwnership::keyFor('default'), ['owner' => 'elsewhere/1']);
 
-        $ownership = new ScheduleOwnership('default', $cache);
+        $ownership = new ScheduleOwnership('default', $cache, new MutexLock(new InMemoryMutex()));
 
         $this->assertSame(OwnershipStatus::Held, $ownership->acquire('rev-1', $this->at(), $this->window()));
+    }
+
+    /**
+     * Refused rather than run: without a lock two processes starting at the same moment both
+     * read the schedule as free and both write themselves in.
+     */
+    public function testAStateIsNotTakenWithoutALock(): void
+    {
+        $this->expectException(LogicException::class);
+        $this->expectExceptionMessage(
+            'Which process is planning schedule "default" cannot be kept in a state without a lock.',
+        );
+
+        new ScheduleOwnership('default', new InMemoryCache());
+    }
+
+    /**
+     * A caller already holding the schedule lock asks without the lock being taken a second
+     * time, which would wait on the caller itself.
+     */
+    public function testACallerHoldingTheLockAsksWithoutTakingItAgain(): void
+    {
+        $cache = new InMemoryCache();
+        $lock = new CountingLock();
+        $ownership = new ScheduleOwnership('default', $cache, $lock);
+
+        $this->assertTrue($lock->acquire());
+
+        $status = $ownership->whileLocked(
+            fn(): OwnershipStatus => $ownership->acquire('rev-1', $this->at(), $this->window()),
+        );
+
+        $this->assertSame(OwnershipStatus::Held, $status);
+        $this->assertSame(1, $lock->acquisitions());
+        $this->assertTrue($lock->isHeld(), 'the lock is the caller\'s to release');
+
+        $lock->release();
+        $ownership->release();
+
+        $this->assertSame(2, $lock->acquisitions(), 'taken again once the caller no longer holds it');
+        $this->assertFalse($lock->isHeld());
     }
 
     public function testAScheduleWithNoStateIsAlwaysThisProcesssToPlan(): void

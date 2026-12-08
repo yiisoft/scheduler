@@ -20,13 +20,19 @@ use Yiisoft\Scheduler\Handler\CallableTaskHandler;
 use Yiisoft\Scheduler\RecurringTask;
 use Yiisoft\Scheduler\Schedule;
 use Yiisoft\Scheduler\Scheduler;
+use Yiisoft\Scheduler\Lock\FileLock;
+use Yiisoft\Scheduler\Lock\MutexLock;
+use Yiisoft\Scheduler\Tests\Support\CountingLock;
 use Yiisoft\Scheduler\Tests\Support\InMemoryCache;
+use Yiisoft\Scheduler\Tests\Support\InMemoryMutex;
 use Yiisoft\Scheduler\TaskContext;
 use Yiisoft\Scheduler\TaskStatus;
 use Yiisoft\Scheduler\Tests\Support\TestClock;
 
+use function array_filter;
 use function function_exists;
 use function hash;
+use function in_array;
 use function is_array;
 
 use const SIG_DFL;
@@ -207,7 +213,7 @@ final class ScheduleOwnerTest extends TestCase
 
         $this->assertNotNull($before);
 
-        $taken = new ScheduleOwnership('default', $cache);
+        $taken = new ScheduleOwnership('default', $cache, new MutexLock(new InMemoryMutex()));
         $taken->acquire('rev-of-another-schedule', $this->at('+2 minutes'), $schedule->getReplaceOwnerAfter());
 
         $this->assertSame($before, $cache->get($key));
@@ -215,31 +221,116 @@ final class ScheduleOwnerTest extends TestCase
 
     /**
      * A run waits for a process slot after it was claimed, and the schedule can change hands
-     * while it waits. Asked again rather than remembered, so what is given back then is given
-     * back rather than started.
+     * while it waits. Asked again as the run is started rather than remembered, and a run of a
+     * schedule that is no longer this process's is given back rather than started.
      */
-    public function testAPlannerIsAskedAgainWhetherTheScheduleIsStillItsToPlan(): void
+    public function testARunIsNotStartedOnceTheScheduleIsNoLongerThisProcesssToPlan(): void
     {
         $cache = new InMemoryCache();
         $clock = new TestClock();
-
-        $schedule = (new Schedule())
-            ->stateful($cache)
-            ->task(RecurringTask::cron('* * * * *', static fn() => null));
-
-        $generator = new TaskGenerator($schedule, $clock);
+        $task = RecurringTask::cron('* * * * *', static fn() => null);
+        $generator = new TaskGenerator((new Schedule())->stateful($cache)->task($task), $clock);
 
         $this->drain($generator);
         $clock->advance('+1 minute');
-        $this->drain($generator);
+        [$first] = $this->drain($generator);
 
-        $this->assertTrue($generator->stillOurs());
+        $this->assertTrue($generator->markStarted($first));
+
+        $clock->advance('+1 minute');
+        [$second] = $this->drain($generator);
 
         // Taken over while the run it handed out was waiting for a process slot.
         $this->plantOwner($cache, 'default', 'elsewhere/1', $this->at('+2 minutes'), 'rev-of-another-schedule');
 
-        $this->assertFalse($generator->stillOurs());
+        $this->assertFalse($generator->markStarted($second));
         $this->assertTrue($generator->isFenced());
+        $this->assertArrayHasKey(
+            $second->triggeredAt->format('U.u'),
+            array_filter(
+                $this->recordOf($cache, $task->getId())[4],
+                static fn(array $claim): bool => '' === $claim[0],
+            ),
+            'the run is given back',
+        );
+    }
+
+    /**
+     * Who is planning is asked and the start of a run is written in one hold of the schedule
+     * lock. In two, a process could take the schedule over after the answer and before the
+     * start, and the run would be started by a process that is no longer planning.
+     */
+    public function testWhoIsPlanningIsAskedInTheHoldOfTheLockARunIsStartedIn(): void
+    {
+        $cache = new InMemoryCache();
+        $clock = new TestClock();
+        $lock = new CountingLock();
+        $task = RecurringTask::cron('* * * * *', static fn() => null);
+        $generator = new TaskGenerator((new Schedule())->stateful($cache)->lock($lock)->task($task), $clock);
+
+        $this->drain($generator);
+        $clock->advance('+1 minute');
+        [$context] = $this->drain($generator);
+
+        $holds = $this->holdsTouching($cache, $lock, $task);
+
+        $this->assertTrue($generator->markStarted($context));
+        $this->assertSame(['owner' => [$lock->acquisitions()], 'task' => [$lock->acquisitions()]], $holds->getArrayCopy());
+    }
+
+    /**
+     * The same for the runs a tick hands out: each is claimed in the hold of the lock the
+     * schedule was found to be this process's in.
+     */
+    public function testWhoIsPlanningIsAskedInTheHoldOfTheLockRunsAreClaimedIn(): void
+    {
+        $cache = new InMemoryCache();
+        $clock = new TestClock();
+        $lock = new CountingLock();
+        $task = RecurringTask::cron('* * * * *', static fn() => null);
+        $generator = new TaskGenerator((new Schedule())->stateful($cache)->lock($lock)->task($task), $clock);
+
+        $this->drain($generator);
+        $clock->advance('+1 minute');
+
+        $holds = $this->holdsTouching($cache, $lock, $task);
+
+        $this->assertCount(1, $this->drain($generator));
+        $this->assertSame(['owner' => [$lock->acquisitions()], 'task' => [$lock->acquisitions()]], $holds->getArrayCopy());
+    }
+
+    /**
+     * A schedule with a state and no lock of its own is given one, so that two processes
+     * starting at the same moment cannot both find the schedule free. Without it the read and
+     * the write of the owner record are two steps with nothing between the two processes.
+     */
+    public function testTheOwnerRecordOfAScheduleWithNoLockOfItsOwnIsOnlyTouchedUnderALock(): void
+    {
+        $cache = new InMemoryCache();
+        $clock = new TestClock();
+        $key = ScheduleOwnership::keyFor('default');
+        /** @var ArrayObject<int, string> $unlocked */
+        $unlocked = new ArrayObject();
+        $touched = 0;
+
+        $cache->whenTouched($key, static function (string $operation) use ($key, $unlocked, &$touched): void {
+            ++$touched;
+            $probe = FileLock::inTemporaryDirectory($key);
+
+            if ($probe->acquire()) {
+                $probe->release();
+                $unlocked[] = $operation;
+            }
+        });
+
+        $scheduler = $this->scheduler($cache, $clock, self::log());
+        $scheduler->tick();
+        $clock->advance('+1 minute');
+        $scheduler->nextRunDate();
+        $scheduler->tick();
+
+        $this->assertGreaterThan(0, $touched);
+        $this->assertSame([], $unlocked->getArrayCopy());
     }
 
     /**
@@ -271,7 +362,7 @@ final class ScheduleOwnerTest extends TestCase
         $this->assertNull($cache->get(ScheduleOwnership::keyFor('default')));
         $this->assertSame(
             OwnershipStatus::Held,
-            (new ScheduleOwnership('default', $cache))
+            (new ScheduleOwnership('default', $cache, new MutexLock(new InMemoryMutex())))
                 ->acquire('rev-1', $clock->now(), $schedule->getReplaceOwnerAfter()),
         );
     }
@@ -301,7 +392,7 @@ final class ScheduleOwnerTest extends TestCase
         $this->assertSame(TaskStatus::Claimed, $claimed[1]);
         $this->assertSame(ProcessOwner::current(), $claimed[2]);
 
-        $taken = new ScheduleOwnership('default', $cache);
+        $taken = new ScheduleOwnership('default', $cache, new MutexLock(new InMemoryMutex()));
         $taken->acquire('rev-of-another-schedule', $this->at('+2 minutes'), $schedule->getReplaceOwnerAfter());
 
         $this->assertEquals($claimed, $this->recordOf($cache, $recurring->getId()));
@@ -573,6 +664,42 @@ final class ScheduleOwnerTest extends TestCase
         $this->expectExceptionMessage('The schedule revision must not be empty.');
 
         (new Schedule())->revision('');
+    }
+
+    /**
+     * Which hold of the lock each read or write of the owner record and each write of the
+     * record of a task is made in, from here on. A hold is numbered by how many times the lock
+     * had been taken by then, and a touch outside any hold is numbered zero.
+     *
+     * @return ArrayObject<string, list<int>>
+     */
+    private function holdsTouching(InMemoryCache $cache, CountingLock $lock, RecurringTask $task): ArrayObject
+    {
+        /** @var ArrayObject<string, list<int>> $holds */
+        $holds = new ArrayObject();
+
+        $note = static function (string $what) use ($holds, $lock): void {
+            $hold = $lock->isHeld() ? $lock->acquisitions() : 0;
+            $seen = $holds[$what] ?? [];
+
+            if (!in_array($hold, $seen, true)) {
+                $seen[] = $hold;
+            }
+
+            $holds[$what] = $seen;
+        };
+
+        $cache->whenTouched(ScheduleOwnership::keyFor('default'), static fn() => $note('owner'));
+        $cache->whenTouched(
+            'yii_schedule_checkpoint_' . hash('xxh3', 'default') . '_' . hash('xxh3', $task->getId()),
+            static function (string $operation) use ($note): void {
+                if ('set' === $operation) {
+                    $note('task');
+                }
+            },
+        );
+
+        return $holds;
     }
 
     /**
