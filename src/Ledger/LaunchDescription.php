@@ -66,6 +66,20 @@ final class LaunchDescription
             || self::differ($this->startedAt, $other->startedAt);
     }
 
+    /**
+     * Whether this is the other description, fact for fact.
+     *
+     * What a release is held to: the caller names the process it is giving up as the record
+     * described it, and a record that has since come to hold another one is left alone.
+     */
+    public function equals(self $other): bool
+    {
+        return $this->host === $other->host
+            && $this->pid === $other->pid
+            && $this->bootId === $other->bootId
+            && $this->startedAt === $other->startedAt;
+    }
+
     private static function differ(?string $recorded, ?string $observed): bool
     {
         return null !== $recorded && null !== $observed && $recorded !== $observed;

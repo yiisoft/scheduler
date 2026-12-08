@@ -108,10 +108,17 @@ interface LedgerCommandInterface
      *
      * Refused when the record holds no process, so that a release cannot write an observation
      * over the one belonging to the process it was actually taken from.
+     *
+     * The process given up is named, as the record described it, and the release is refused
+     * when the record holds another one. An authority outlives the process it found: the
+     * attempt that released the worker of the attempt before it launches its own under the
+     * same authority, and a release of the first that arrives twice would otherwise give up
+     * the second and explain it with what was seen of the first.
      */
     public function releaseProcess(
         ExecutionIdentity $identity,
         ExecutionAuthority $authority,
+        LaunchDescription $process,
         ?ProcessObservation $observation,
         DateTimeImmutable $at,
     ): TransitionResult;
