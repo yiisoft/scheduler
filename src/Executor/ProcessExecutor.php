@@ -45,8 +45,9 @@ use const SIGTERM;
  * ends of it once the program has. That takes ext-pcntl and ext-posix, and is done only where
  * a SIGTERM would end this process; one handling the signal itself, as the daemon running its
  * tasks one after another does, waits for the program as before. A program that ignores
- * SIGTERM outlives its task process when the scheduler resorts to SIGKILL, which cannot be
- * passed on, and so does one started where the two extensions are missing or on Windows.
+ * SIGTERM is killed with its task process: the scheduler signals the process group the task
+ * process makes for itself. One started where the two extensions are missing, or on Windows,
+ * outlives its task process.
  *
  * There is no time limit here: how long a task may run is the business of the scheduler that
  * starts it rather than of this executor.

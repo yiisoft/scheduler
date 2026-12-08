@@ -168,9 +168,11 @@ refused: PHP started with `-v` or `-l` exits with zero without running the scrip
 A program is a process of the operating system's rather than a child the scheduler keeps track
 of. `schedule:work` shutting down signals the task processes it forked, and a task process
 passes the `SIGTERM` on to the program it started and ends once the program has. That needs
-`ext-pcntl` and `ext-posix`. A program that ignores `SIGTERM` is left running when the daemon
-resorts to `SIGKILL` after its five seconds, as is one started where those extensions are
-missing or on Windows, so give a task a program that stops when asked or can be left to finish.
+`ext-pcntl` and `ext-posix`. A program that ignores `SIGTERM` is killed with its task process
+when the daemon resorts to `SIGKILL` after its five seconds: each task process is the leader of
+a process group of its own, and the daemon signals the group. A program started where those
+extensions are missing, or on Windows, is left running, so give a task there a program that can
+be left to finish.
 
 `CallableCommand::of()` names a service and a method instead of holding a callable. It is
 resolved by the container the executor was built with, which is the container of the process

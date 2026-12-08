@@ -770,6 +770,13 @@ final class Scheduler
      */
     private function runChild(RecurringTask $task, TaskContext $context): never
     {
+        // A process group of its own, so that a shutdown reaches whatever the task starts as
+        // well as this process: a program that ignores the request to stop is otherwise left
+        // running once this process is killed for not having stopped in time.
+        if (function_exists('posix_setpgid')) {
+            @posix_setpgid(0, 0);
+        }
+
         // The fork copied the parent's bookkeeping along with its signal handlers. Left as
         // they are, the inherited SIGCHLD handler would reap the subprocesses the task itself
         // starts, and the inherited SIGTERM handler would swallow the stop request a shutdown
@@ -974,6 +981,18 @@ final class Scheduler
     }
 
     /**
+     * Signals a task process and everything it started: its process group, which the child
+     * makes for itself as it begins, or the process alone where there is no such group, which
+     * is a child that has not got that far yet or a platform that cannot make one.
+     */
+    private static function signalChild(int $pid, int $signal): void
+    {
+        if (!@posix_kill(-$pid, $signal)) {
+            posix_kill($pid, $signal);
+        }
+    }
+
+    /**
      * The shutdown itself: SIGTERM, a grace period, then SIGKILL for whatever is left.
      */
     private function stopChildren(): void
@@ -992,7 +1011,7 @@ final class Scheduler
         }
 
         foreach (array_keys($this->children) as $pid) {
-            posix_kill($pid, SIGTERM);
+            self::signalChild($pid, SIGTERM);
         }
 
         $deadline = hrtime(true) + self::TERMINATION_TIMEOUT_SECONDS * 1_000_000_000;
@@ -1022,7 +1041,7 @@ final class Scheduler
 
             if (hrtime(true) >= $deadline) {
                 foreach ($pending as $pid) {
-                    posix_kill($pid, SIGKILL);
+                    self::signalChild($pid, SIGKILL);
                     // Just killed, so this returns at once; a signal interrupting it (-1)
                     // still ends the wait rather than looping on a process that is gone.
                     $reaped = pcntl_waitpid($pid, $status);
