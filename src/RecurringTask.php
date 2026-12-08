@@ -223,6 +223,13 @@ final class RecurringTask
      * created in a loop, which are one line of code however many of them there are, and objects
      * of one class differing in what they were constructed with, which the class name alone
      * does not tell apart.
+     *
+     * The same holds for a callable held by a {@see Executor\CallableCommand}: it is described
+     * by the file and line of a closure or by the class and method of anything else, and not by
+     * what the closure captured or what the object of the method holds. Supply an identifier
+     * whenever that is what makes two such tasks differ, and whenever a task has to keep its
+     * checkpoint through a restart or a deploy that may move the closure to another line: the
+     * identifier given here is the only part of it that stays as it is written.
      */
     public function withId(string $id): self
     {

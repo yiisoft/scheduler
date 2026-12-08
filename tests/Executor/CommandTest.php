@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Yiisoft\Scheduler\Tests\Executor;
 
+use DateTimeImmutable;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Yiisoft\Scheduler\Exception\LogicException;
@@ -163,7 +164,21 @@ final class CommandTest extends TestCase
 
     public function testACallableCommandSaysWhichServiceItCalls(): void
     {
-        $this->assertSame('callable(App\\Report::send)', (string) CallableCommand::of('App\\Report', 'send'));
+        $this->assertSame('service(App\\Report::send)', (string) CallableCommand::of('App\\Report', 'send'));
+    }
+
+    public function testAHeldMethodAndAServiceOfTheSameNameAreTwoTasks(): void
+    {
+        // The first calls the object it holds, the second whatever the container answers with.
+        $held = CallableCommand::call([new DateTimeImmutable(), 'getTimestamp']);
+        $service = CallableCommand::of(DateTimeImmutable::class, 'getTimestamp');
+
+        $this->assertSame('callable(DateTimeImmutable::getTimestamp)', (string) $held);
+        $this->assertSame('service(DateTimeImmutable::getTimestamp)', (string) $service);
+        $this->assertNotSame(
+            RecurringTask::cron('@daily', $held)->getId(),
+            RecurringTask::cron('@daily', $service)->getId(),
+        );
     }
 
     public function testTheSameEnvironmentWrittenInAnotherOrderIsOneTask(): void

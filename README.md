@@ -463,6 +463,14 @@ concerned, and moving one to another line makes it a task the checkpoint has nev
 object is described by its class and not by what it was constructed with, so `new
 SendReport('eu')` and `new SendReport('us')` are one task too.
 
+A command is described by what it says it runs. `CallableCommand::of()` reads as
+`service(ReportSender::sendDaily)` and `CallableCommand::call()` as `callable(...)` around the
+file and line of a closure or the class and method of anything else, so a service asked of the
+container and a held object of the same class and method are two tasks. A held callable is
+still not described by what its closure captured or by what the object of its method holds:
+give `withId()` to each of two that share a declaration and differ only in that, and to any
+whose checkpoint has to survive a restart or a deploy that may move the closure to another line.
+
 ```php
 $tasks = [];
 

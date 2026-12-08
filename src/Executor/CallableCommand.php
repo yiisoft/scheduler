@@ -7,6 +7,7 @@ namespace Yiisoft\Scheduler\Executor;
 use Closure;
 use ReflectionFunction;
 use Yiisoft\Scheduler\Exception\LogicException;
+use Yiisoft\Scheduler\RecurringTask;
 
 use function is_array;
 use function is_object;
@@ -20,6 +21,10 @@ use function sprintf;
  * one that calls it. Given the name of a service and a method, it holds the two names, and the
  * process that runs it asks its container for the service: the dependencies are then the ones
  * of the process doing the work rather than the ones of the process that planned it.
+ *
+ * The two describe themselves differently, `callable(...)` and `service(...)`: one calls the
+ * object it was given and the other whatever the container answers with, which are two tasks
+ * even where the class and the method are the same.
  */
 final class CallableCommand implements CommandInterface
 {
@@ -34,19 +39,28 @@ final class CallableCommand implements CommandInterface
 
     public function __toString(): string
     {
-        return sprintf('callable(%s)', $this->description);
+        return $this->description;
     }
 
     /**
      * A callable this process already holds.
+     *
+     * It is described by where it is declared: the file and line of a closure, the class and
+     * method of anything else. What a closure captured and what the object of a method holds
+     * are not part of that, so two callables of one declaration differing only in those are
+     * one task to a checkpoint. Give each a stable identifier of its own with
+     * {@see RecurringTask::withId()}.
      */
     public static function call(callable $callable): self
     {
-        return new self(Closure::fromCallable($callable), null, self::describe($callable));
+        return new self(Closure::fromCallable($callable), null, sprintf('callable(%s)', self::describe($callable)));
     }
 
     /**
      * A method of a service, resolved by the container of whichever process runs the command.
+     *
+     * It is described as a service rather than as a callable, so it is never taken for a
+     * callable holding an object of a class of the same name.
      *
      * @param string $service The container entry, usually a class name.
      * @param string $method The method to call on it.
@@ -57,7 +71,7 @@ final class CallableCommand implements CommandInterface
             throw new LogicException('A service and a method are both needed to name a callable.');
         }
 
-        return new self(null, [$service, $method], sprintf('%s::%s', $service, $method));
+        return new self(null, [$service, $method], sprintf('service(%s::%s)', $service, $method));
     }
 
     /**
