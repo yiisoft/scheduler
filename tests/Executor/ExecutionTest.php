@@ -177,6 +177,17 @@ final class ExecutionTest extends TestCase
         $this->assertSame(PHP_BINARY . '|weekly', file_get_contents($output));
     }
 
+    public function testAnOptionForPhpItselfIsInForceWhenTheScriptRuns(): void
+    {
+        $output = $this->file();
+        $script = $this->file();
+        file_put_contents($script, '<?php file_put_contents($argv[1], (string) ini_get("memory_limit"));');
+
+        $this->execute(new PhpCommand($script, [$output], null, ['-d', 'memory_limit=123M']));
+
+        $this->assertSame('123M', file_get_contents($output));
+    }
+
     public function testAnEmptyArgumentReachesTheProgram(): void
     {
         $file = $this->file();

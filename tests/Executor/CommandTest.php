@@ -55,6 +55,40 @@ final class CommandTest extends TestCase
             static fn() => new PhpCommand('run.php', [], null, [2 => '-n']),
             'arguments for PHP itself are an ordered list',
         ];
+        yield 'no script' => [static fn() => new PhpCommand(''), 'The script to run cannot be empty'];
+        yield 'NUL in the script' => [static fn() => new PhpCommand("run.php\0"), 'The script to run cannot be empty or hold a NUL byte'];
+        yield 'script arguments out of order' => [
+            static fn() => new PhpCommand('run.php', [1 => 'first', 5 => 'second']),
+            'arguments of a script are an ordered list',
+        ];
+        yield 'a script argument that is not a string' => [
+            static fn() => new PhpCommand('run.php', [17]),
+            'Argument 0 is of type "int"',
+        ];
+        yield 'an option that reports the version' => [
+            static fn() => new PhpCommand('run.php', [], null, ['-v']),
+            '"-v" is not one of them',
+        ];
+        yield 'an option that checks the syntax' => [
+            static fn() => new PhpCommand('run.php', [], null, ['-l']),
+            '"-l" is not one of them',
+        ];
+        yield 'an option that runs other code' => [
+            static fn() => new PhpCommand('run.php', [], null, ['-r', 'exit(0);']),
+            '"-r" is not one of them',
+        ];
+        yield 'two options written as one' => [
+            static fn() => new PhpCommand('run.php', [], null, ['-nv']),
+            '"-nv" is not one of them',
+        ];
+        yield 'a long option that reports the version' => [
+            static fn() => new PhpCommand('run.php', [], null, ['--version']),
+            '"--version" is not one of them',
+        ];
+        yield 'an option left without its value' => [
+            static fn() => new PhpCommand('run.php', [], null, ['-n', '-d']),
+            '"-d" needs a value after it',
+        ];
         yield 'no service' => [static fn() => CallableCommand::of(''), 'A service and a method are both needed'];
     }
 
@@ -68,6 +102,16 @@ final class CommandTest extends TestCase
         $this->expectExceptionMessage($message);
 
         $build();
+    }
+
+    public function testAPhpCommandTakesTheOptionsThatSetUpTheRunOfTheScript(): void
+    {
+        $options = ['-n', '-d', 'memory_limit=1G', '-dmemory_limit=1G', '-c', '/etc/php', '-c/etc/php', '-z', 'ext.so', '--define', '-v'];
+
+        $this->assertSame(
+            [PHP_BINARY, ...$options, '-f', 'run.php', '--'],
+            (new PhpCommand('run.php', [], null, $options))->resolve()->getCommandLine(),
+        );
     }
 
     public function testTwoProgramsDifferingOnlyInAnArgumentAreTwoTasks(): void

@@ -7,7 +7,11 @@ namespace Yiisoft\Scheduler\Executor;
 use Yiisoft\Scheduler\Exception\LogicException;
 
 use function array_is_list;
+use function get_debug_type;
+use function implode;
+use function in_array;
 use function is_string;
+use function preg_match;
 use function sprintf;
 use function str_contains;
 use function var_export;
@@ -24,11 +28,14 @@ use const PHP_BINARY;
  */
 final class PhpCommand implements CommandInterface
 {
+    private const OPTIONS = ['-n', '--no-php-ini'];
+    private const OPTIONS_TAKING_A_VALUE = ['-c', '--php-ini', '-d', '--define', '-z', '--zend-extension'];
+
     /**
      * @param string $script The script to run, as a path.
      * @param array<array-key, mixed> $arguments The arguments for the script.
      * @param string|null $binary The PHP binary, or null for the one running this process.
-     * @param array<array-key, mixed> $options Arguments for PHP itself, such as `-d` settings.
+     * @param array<array-key, mixed> $options Arguments for PHP itself, of the ones that set up the run of the script: `-c`, `-d`, `-n` and `-z`, or the same by their long names.
      * @param array<array-key, mixed> $environment Environment variables added to the ones inherited.
      * @param string|null $workingDirectory The directory to run in, or null for the current one.
      */
@@ -40,6 +47,28 @@ final class PhpCommand implements CommandInterface
         private readonly array $environment = [],
         private readonly ?string $workingDirectory = null,
     ) {
+        if ('' === $script || str_contains($script, "\0")) {
+            throw new LogicException('The script to run cannot be empty or hold a NUL byte.');
+        }
+
+        // Checked here rather than left to the program this resolves to: unpacked between the
+        // options and the script, a list with gaps in its keys would arrive there in order.
+        if (!array_is_list($arguments)) {
+            throw new LogicException('The arguments of a script are an ordered list.');
+        }
+
+        foreach ($arguments as $position => $argument) {
+            if (!is_string($argument)) {
+                throw new LogicException(
+                    sprintf(
+                        'Argument %d is of type "%s"; arguments are passed to the script as strings.',
+                        $position,
+                        get_debug_type($argument),
+                    ),
+                );
+            }
+        }
+
         if (null !== $binary && ('' === $binary || str_contains($binary, "\0"))) {
             throw new LogicException('The PHP binary cannot be empty or hold a NUL byte.');
         }
@@ -48,11 +77,7 @@ final class PhpCommand implements CommandInterface
             throw new LogicException('The arguments for PHP itself are an ordered list.');
         }
 
-        foreach ($options as $option) {
-            if (!is_string($option)) {
-                throw new LogicException('The arguments for PHP itself are strings.');
-            }
-        }
+        self::assertOptionsRunTheScript($options);
 
         // Everything else is the same as a program and its arguments, and is checked there once
         // rather than twice here.
@@ -107,5 +132,51 @@ final class PhpCommand implements CommandInterface
             $this->environment,
             $this->workingDirectory,
         );
+    }
+
+    /**
+     * PHP started with `-v`, `-l`, `-r` and the like does something other than run the script
+     * and still exits with zero, which would pass for a run of the task. Only the options that
+     * set up the run are taken, each a whole argument: PHP reads `-nv` as `-n` and `-v`.
+     *
+     * @param list<mixed> $options
+     */
+    private static function assertOptionsRunTheScript(array $options): void
+    {
+        $expectsValue = null;
+
+        foreach ($options as $option) {
+            if (!is_string($option)) {
+                throw new LogicException('The arguments for PHP itself are strings.');
+            }
+
+            if (null !== $expectsValue) {
+                $expectsValue = null;
+
+                continue;
+            }
+
+            if (in_array($option, self::OPTIONS_TAKING_A_VALUE, true)) {
+                $expectsValue = $option;
+
+                continue;
+            }
+
+            if (in_array($option, self::OPTIONS, true) || 1 === preg_match('/^-[cdz]./s', $option)) {
+                continue;
+            }
+
+            throw new LogicException(
+                sprintf(
+                    'The arguments for PHP itself are %s, with their values: they set up the run of the script, and "%s" is not one of them.',
+                    implode(', ', [...self::OPTIONS, ...self::OPTIONS_TAKING_A_VALUE]),
+                    $option,
+                ),
+            );
+        }
+
+        if (null !== $expectsValue) {
+            throw new LogicException(sprintf('The PHP option "%s" needs a value after it.', $expectsValue));
+        }
     }
 }
