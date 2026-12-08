@@ -9,6 +9,7 @@ use DateInterval;
 use ReflectionFunction;
 use Throwable;
 use Yiisoft\Queue\Message\MessageInterface;
+use Yiisoft\Scheduler\Executor\CommandInterface;
 use Yiisoft\Scheduler\Trigger\CronExpressionTrigger;
 use Yiisoft\Scheduler\Trigger\PeriodicTrigger;
 use Yiisoft\Scheduler\Trigger\TriggerInterface;
@@ -34,13 +35,14 @@ use const SORT_STRING;
 /**
  * A task paired with the trigger deciding when it runs.
  *
- * The task itself may be a callable to invoke, the name of a console command to run,
- * or an object to push to the queue (when a queue producer is configured).
+ * The task itself may be a command saying what it runs and leaving the running to the executor
+ * registered for it, a callable to invoke, the name of a console command to run, or an object
+ * to push to the queue (when a queue producer is configured).
  */
 final class RecurringTask
 {
     /**
-     * @param callable|object|string $task A callable to invoke, a console command name, or a queue message object.
+     * @param callable|object|string $task A command of one of the kinds in {@see Executor}, a callable to invoke, a console command name, or a queue message object.
      */
     private function __construct(
         private readonly TriggerInterface $trigger,
@@ -49,7 +51,7 @@ final class RecurringTask
     ) {}
 
     /**
-     * @param callable|object|string $task A callable to invoke, a console command name, or a queue message object.
+     * @param callable|object|string $task A command of one of the kinds in {@see Executor}, a callable to invoke, a console command name, or a queue message object.
      */
     public static function cron(string $expression, callable|object|string $task, ?string $timezone = null): self
     {
@@ -70,7 +72,7 @@ final class RecurringTask
     }
 
     /**
-     * @param callable|object|string $task A callable to invoke, a console command name, or a queue message object.
+     * @param callable|object|string $task A command of one of the kinds in {@see Executor}, a callable to invoke, a console command name, or a queue message object.
      */
     public static function every(int|string|DateInterval $interval, callable|object|string $task): self
     {
@@ -84,7 +86,7 @@ final class RecurringTask
     }
 
     /**
-     * @param callable|object|string $task A callable to invoke, a console command name, or a queue message object.
+     * @param callable|object|string $task A command of one of the kinds in {@see Executor}, a callable to invoke, a console command name, or a queue message object.
      */
     public static function trigger(TriggerInterface $trigger, callable|object|string $task): self
     {
@@ -216,11 +218,19 @@ final class RecurringTask
      *
      * The generated identifier is derived from the description the trigger gives of itself and
      * from what the task is: the command name, the class of an object, the type and payload of
-     * a queue message, or the file and line a closure is declared at. Tasks that are alike in
+     * a queue message, the file and line a closure is declared at, or the class of a command
+     * and the description it gives of itself. Tasks that are alike in
      * all of that need identifiers of their own to be in one schedule. Such are closures
      * created in a loop, which are one line of code however many of them there are, and objects
      * of one class differing in what they were constructed with, which the class name alone
      * does not tell apart.
+     *
+     * The same holds for a callable held by a {@see Executor\CallableCommand}: it is described
+     * by the file and line of a closure or by the class and method of anything else, and not by
+     * what the closure captured or what the object of the method holds. Supply an identifier
+     * whenever that is what makes two such tasks differ, and whenever a task has to keep its
+     * checkpoint through a restart or a deploy that may move the closure to another line: the
+     * identifier given here is the only part of it that stays as it is written.
      */
     public function withId(string $id): self
     {
@@ -276,6 +286,17 @@ final class RecurringTask
      */
     private static function generateId(string $kind, string $triggerDescription, mixed $task): string
     {
+        // A command is hashed from a string no other task value can give: those begin with the
+        // kind of the trigger, and a console command may be named anything, the class and
+        // description of a command included. The description of the trigger is quoted, so
+        // where it ends and the class begins is not left to what the two happen to hold.
+        if ($task instanceof CommandInterface) {
+            return hash(
+                'xxh3',
+                sprintf('command:%s:%s:%s', $kind, var_export($triggerDescription, true), self::describeTask($task)),
+            );
+        }
+
         return hash('xxh3', $kind . ':' . $triggerDescription . ':' . self::describeTask($task));
     }
 
@@ -302,6 +323,15 @@ final class RecurringTask
             $method = $task[1] ?? null;
 
             return sprintf('%s::%s', $target, is_string($method) ? $method : 'unknown');
+        }
+
+        // A command describes itself, and describes itself the same way every time it is built:
+        // what it runs is the whole of what it is, while a callable or a message is read here
+        // for the part of it that says which task it is. Its class goes in front, because the
+        // class is what picks the executor: two classes describing themselves alike are run
+        // by different executors and are different tasks.
+        if ($task instanceof CommandInterface) {
+            return sprintf('%s:%s', $task::class, (string) $task);
         }
 
         // Messages of one class are told apart by their type and their payload: GenericMessage is
