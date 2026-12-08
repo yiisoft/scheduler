@@ -28,6 +28,7 @@ final class Schedule
     private ?LockInterface $lock = null;
     private ?CacheInterface $state = null;
     private ?LedgerCommandInterface $ledger = null;
+    private ?string $revision = null;
     private bool $onlyLastMissedRun = false;
     private ?DateInterval $reclaimAfter = null;
     /** @var list<callable(TaskContext, RecurringTask): void> */
@@ -100,6 +101,34 @@ final class Schedule
     public function ledger(LedgerCommandInterface $ledger): static
     {
         $this->ledger = $ledger;
+
+        return $this;
+    }
+
+    /**
+     * Names the deployed code and configuration this schedule is planned from, which is the
+     * revision every occurrence is admitted under.
+     *
+     * Without it the revision is worked out from the tasks: their identifiers and what
+     * {@see RecurringTask::getDefinition()} says of them. That is as much as the schedule can
+     * see of itself, and it falls short in two places. A closure is described by the file and
+     * line it was written at, so the same release installed under two paths gives two
+     * revisions, and a closure whose body changed without moving gives the one it had. A
+     * command or a service named by a string is described by that string, whatever the code
+     * behind the name has become.
+     *
+     * An application that knows what it deployed says so here: a release tag, a commit, a
+     * build number, with whatever identifies the configuration if that changes apart from the
+     * code. The value is recorded as given. Every host of one deployment then admits under one
+     * revision, and a new deployment admits under another.
+     */
+    public function revision(string $revision): static
+    {
+        if ('' === $revision) {
+            throw new Exception\LogicException('The revision of a schedule must not be empty.');
+        }
+
+        $this->revision = $revision;
 
         return $this;
     }
@@ -214,6 +243,14 @@ final class Schedule
     public function getLedger(): ?LedgerCommandInterface
     {
         return $this->ledger;
+    }
+
+    /**
+     * @internal
+     */
+    public function getRevision(): ?string
+    {
+        return $this->revision;
     }
 
     /**
