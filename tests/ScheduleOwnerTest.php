@@ -79,6 +79,42 @@ final class ScheduleOwnerTest extends TestCase
         $this->assertNull($cache->get(ScheduleOwnership::keyFor('default')));
     }
 
+    /**
+     * Asking when the next run is due is not planning. An application that only looks dates up
+     * would otherwise hold the schedule for as long as it lives and keep the scheduler out.
+     */
+    public function testAskingForTheNextRunDateLeavesTheScheduleFree(): void
+    {
+        $cache = new InMemoryCache();
+        $clock = new TestClock();
+
+        $scheduler = $this->scheduler($cache, $clock, self::log());
+
+        $this->assertEquals($clock->now()->modify('+1 minute'), $scheduler->nextRunDate());
+        $this->assertNull($cache->get(ScheduleOwnership::keyFor('default')));
+    }
+
+    public function testAskingForTheNextRunDateLeavesAPlannerItsSchedule(): void
+    {
+        $cache = new InMemoryCache();
+        $clock = new TestClock();
+
+        $schedule = (new Schedule())
+            ->stateful($cache)
+            ->task(RecurringTask::cron('* * * * *', static fn() => null));
+
+        $generator = new TaskGenerator($schedule, $clock);
+        $this->drain($generator);
+
+        $this->assertNotNull($generator->getNextRunDate());
+
+        /** @var mixed $record */
+        $record = $cache->get(ScheduleOwnership::keyFor('default'));
+
+        $this->assertIsArray($record);
+        $this->assertSame(ProcessOwner::current(), $record['owner'] ?? null);
+    }
+
     public function testALoopKeepsTheScheduleUntilItEnds(): void
     {
         $log = self::log();

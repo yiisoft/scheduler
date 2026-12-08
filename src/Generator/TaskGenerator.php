@@ -173,13 +173,20 @@ final class TaskGenerator
      *
      * The daemon loop sleeps until this date instead of polling on a fixed interval. When the
      * schedule lock is held by another process, null is returned: that process is the one
-     * driving the schedule, so there is nothing here to wake up for.
+     * driving the schedule, so there is nothing here to wake up for. The same where another
+     * process is planning the schedule.
+     *
+     * Asking is not planning. A process that is not planning the schedule already takes it on
+     * to answer and hands it back before the schedule lock is let go, so the answer is worked
+     * out as any other is and no other process ever finds the schedule held over a question.
      */
     public function getNextRunDate(): ?DateTimeImmutable
     {
         if ($this->fenced || !$this->checkpoint->acquire($this->taskIds())) {
             return null;
         }
+
+        $planning = $this->owned;
 
         try {
             if (!$this->ownLocked($this->clock->now())) {
@@ -196,7 +203,13 @@ final class TaskGenerator
 
             return null === $next || $reclaim < $next ? $reclaim : $next;
         } finally {
-            $this->checkpoint->release();
+            try {
+                if (!$planning && $this->owned) {
+                    $this->ownership->whileLocked(fn() => $this->disown());
+                }
+            } finally {
+                $this->checkpoint->release();
+            }
         }
     }
 

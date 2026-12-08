@@ -162,6 +162,10 @@ final class Scheduler
 
     /**
      * The soonest pending run across all schedules, if any.
+     *
+     * A schedule another process is planning has none to report here. Asking does not keep a
+     * schedule: one this scheduler was not planning already is free again by the time this
+     * returns.
      */
     public function nextRunDate(): ?DateTimeImmutable
     {

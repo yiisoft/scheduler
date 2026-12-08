@@ -493,6 +493,10 @@ $schedule->lock(new FileLock('/var/run/app/schedule.lock'));
 - servers sharing one state need a shared lock, as in
   [Running on multiple servers](#running-on-multiple-servers).
 
+Asking a `Scheduler` for its `nextRunDate()` is not planning: a schedule it was not planning
+already is free again by the time the date is returned, so an application that only looks
+dates up does not keep a scheduler out.
+
 None of it makes this failover between servers: a process on another host cannot be asked
 about at all, so a schedule held there is waited out rather than recovered, and coordinating
 planners across servers is a decision of its own.
