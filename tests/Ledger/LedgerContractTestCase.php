@@ -123,7 +123,7 @@ abstract class LedgerContractTestCase extends TestCase
         $ledger->recordLaunch($identity, $record->authority, LaunchFact::Started, $this->process(), $this->at());
         $ledger->recordOutcome($identity, $record->authority, ExecutionOutcome::Done, $this->at());
 
-        $result = $ledger->releaseProcess($identity, $record->authority, new ProcessObservation(0), $this->at('+1 minute'));
+        $result = $ledger->releaseProcess($identity, $record->authority, $this->process(), new ProcessObservation(0), $this->at('+1 minute'));
 
         $this->assertTrue($result->isAccepted());
         $this->assertSame([], $ledger->holdingProcess($identity->source, 10));
@@ -266,7 +266,7 @@ abstract class LedgerContractTestCase extends TestCase
 
         $this->assertSame(TransitionStatus::AlreadyTerminal, $second->status, 'one receipt for one claim');
 
-        $ledger->releaseProcess($identity, $record->authority, new ProcessObservation(0), $this->at());
+        $ledger->releaseProcess($identity, $record->authority, $this->process(), new ProcessObservation(0), $this->at());
 
         $this->assertSame([], $ledger->unresolved($identity->source, 10));
     }
@@ -468,10 +468,38 @@ abstract class LedgerContractTestCase extends TestCase
         $this->assertTrue($after?->holdsProcess(), 'replacing the authority does not stop the worker');
         $this->assertCount(1, $ledger->holdingProcess($identity->source, 10));
 
-        $released = $ledger->releaseProcess($identity, $second, new ProcessObservation(null, 9), $this->at('+2 minutes'));
+        $released = $ledger->releaseProcess($identity, $second, $this->process(), new ProcessObservation(null, 9), $this->at('+2 minutes'));
 
         $this->assertTrue($released->isAccepted());
         $this->assertSame([], $ledger->holdingProcess($identity->source, 10));
+    }
+
+    public function testAReleaseThatArrivesTwiceLeavesTheProcessLaunchedSinceAlone(): void
+    {
+        $ledger = $this->ledger();
+        $identity = $this->identity();
+
+        $record = $ledger->admit($identity, 'rev-1', $this->at(), $this->at('+1 hour'));
+        $ledger->claim($identity, $record->authority, $this->at());
+        $ledger->recordLaunch($identity, $record->authority, LaunchFact::Started, $this->process(), $this->at());
+
+        $second = $ledger->reauthorize($identity, $record->authority, $this->at('+1 minute'))->record?->authority;
+
+        $this->assertNotNull($second);
+
+        // One authority gives up the worker it found and then launches its own.
+        $ledger->releaseProcess($identity, $second, $this->process(), new ProcessObservation(null, 9), $this->at('+2 minutes'));
+        $ledger->claim($identity, $second, $this->at('+3 minutes'));
+        $ledger->recordLaunch($identity, $second, LaunchFact::Started, $this->process(5151), $this->at('+3 minutes'));
+
+        $again = $ledger->releaseProcess($identity, $second, $this->process(), new ProcessObservation(0), $this->at('+4 minutes'));
+
+        $after = $ledger->find($identity);
+
+        $this->assertSame(TransitionStatus::PhaseNotAllowed, $again->status);
+        $this->assertSame(5151, $after?->process?->pid);
+        $this->assertSame(9, $after->processObservation?->signal, 'what was seen of the first process still explains it');
+        $this->assertNull($after->processObservation->exitCode);
     }
 
     public function testWhatWasSeenOfAReleasedProcessIsKept(): void
@@ -482,7 +510,7 @@ abstract class LedgerContractTestCase extends TestCase
         $record = $ledger->admit($identity, 'rev-1', $this->at(), $this->at('+1 hour'));
         $ledger->claim($identity, $record->authority, $this->at());
         $ledger->recordLaunch($identity, $record->authority, LaunchFact::Started, $this->process(), $this->at());
-        $ledger->releaseProcess($identity, $record->authority, new ProcessObservation(137, 9), $this->at('+1 minute'));
+        $ledger->releaseProcess($identity, $record->authority, $this->process(), new ProcessObservation(137, 9), $this->at('+1 minute'));
 
         $after = $ledger->find($identity);
 
@@ -501,7 +529,7 @@ abstract class LedgerContractTestCase extends TestCase
         $record = $ledger->admit($identity, 'rev-1', $this->at(), $this->at('+1 hour'));
         $ledger->claim($identity, $record->authority, $this->at());
         $ledger->recordLaunch($identity, $record->authority, LaunchFact::Started, $this->process(), $this->at());
-        $ledger->releaseProcess($identity, $record->authority, new ProcessObservation(137, 9), $this->at('+1 minute'));
+        $ledger->releaseProcess($identity, $record->authority, $this->process(), new ProcessObservation(137, 9), $this->at('+1 minute'));
 
         $second = $ledger->reauthorize($identity, $record->authority, $this->at('+2 minutes'))->record?->authority;
 
@@ -511,7 +539,7 @@ abstract class LedgerContractTestCase extends TestCase
         $ledger->recordLaunch($identity, $second, LaunchFact::Started, $this->process(5151), $this->at('+3 minutes'));
 
         // Nobody waited on this one, so there is nothing to say about how it ended.
-        $released = $ledger->releaseProcess($identity, $second, null, $this->at('+4 minutes'));
+        $released = $ledger->releaseProcess($identity, $second, $this->process(5151), null, $this->at('+4 minutes'));
 
         $this->assertTrue($released->isAccepted());
         $this->assertNull(
@@ -555,7 +583,7 @@ abstract class LedgerContractTestCase extends TestCase
 
         $record = $ledger->admit($identity, 'rev-1', $this->at(), $this->at('+1 hour'));
 
-        $result = $ledger->releaseProcess($identity, $record->authority, new ProcessObservation(0), $this->at());
+        $result = $ledger->releaseProcess($identity, $record->authority, $this->process(), new ProcessObservation(0), $this->at());
 
         $this->assertSame(TransitionStatus::PhaseNotAllowed, $result->status);
         $this->assertNull($ledger->find($identity)?->processObservation);
