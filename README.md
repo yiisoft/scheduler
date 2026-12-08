@@ -439,17 +439,29 @@ found by its name with the differences a retyped name picks up taken out, so `re
 `Reports` and ` reports ` are one schedule rather than three owners of one set of records.
 
 A process that stops hands the schedule back, which includes a `schedule:run` that ends when
-its tick is over. One that is killed leaves the record behind, and the next process takes over
-as soon as it can prove that process is gone. Only a process of the same host can be asked
-about, and only with ext-posix. Everything else is left to a window:
+its tick is over. One that is killed leaves the record behind, and what the next process does
+about it depends on what it can find out about the process the record names. Only a process of
+the same host can be asked about, and only with ext-posix:
+
+- one that is gone is replaced at once;
+- one that is still there keeps the schedule, however long ago it wrote its record. A planner
+  with nothing due sleeps until the next run, and that is not a reason to replace it;
+- one that cannot be asked about is replaced once a window has run out since it last wrote its
+  record.
 
 ```php
 $schedule->replaceOwnerAfter(300); // or a DateInterval
 ```
 
-The window defaults to a day, the same as the reclaim window, and for the same reason: it has
-to outlast the longest a tick can take, because a process still working its way through one has
-not been heard from either, and replacing it would put two processes on one schedule.
+The window defaults to a day, the same as the reclaim window. A process holding a schedule
+writes its record again once half the window is spent, and `schedule:work` wakes up for that
+when nothing is due before then. The window still has to outlast the longest a tick can take,
+because a process working its way through one writes nothing until the tick after it, and
+replacing it would put two processes on one schedule.
+
+Whether a process is still there is asked of its pid, and a pid is given to something else once
+the process it belonged to is gone. A record left by a killed planner whose pid has since gone
+to another process reads as a planner that is still there, and stands until that process ends.
 
 This is a contract between the processes reading one state, and it is as exclusive as the lock
 of the schedule makes it. With `lock()` the read and the write that settle an owner are one

@@ -90,22 +90,41 @@ final class ProcessOwner
      */
     public static function isGone(string $owner): bool
     {
+        return false === self::probe($owner);
+    }
+
+    /**
+     * Whether the process named by an owner string is known to be there. Answers false wherever
+     * it cannot be asked about, which is not the same as gone: {@see isGone()} answers false for
+     * such a process too.
+     */
+    public static function isLive(string $owner): bool
+    {
+        return true === self::probe($owner);
+    }
+
+    /**
+     * Asks the host about a process: true where it is there, false where it is gone, and null
+     * where it cannot be asked about, which is a process of another host, any process without
+     * ext-posix, and a payload holding anything but an exact pid.
+     */
+    private static function probe(string $owner): ?bool
+    {
         [$host, $pid] = array_pad(explode('/', $owner, 2), 2, '');
 
-        // A payload holding anything but an exact pid reads as a process still there.
         if ($host !== self::host() || !function_exists('posix_kill') || (string) (int) $pid !== $pid) {
-            return false;
+            return null;
         }
 
         if ((int) $pid <= 0) {
-            return false;
+            return null;
         }
 
         if (posix_kill((int) $pid, 0)) {
-            return false;
+            return true;
         }
 
         // The signal is refused for a process of another user, which is still a process.
-        return self::EPERM !== posix_get_last_error();
+        return self::EPERM === posix_get_last_error();
     }
 }

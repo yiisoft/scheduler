@@ -9,6 +9,7 @@ use DateTimeImmutable;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
 use Throwable;
+use Yiisoft\Scheduler\Clock\SystemClock;
 use Yiisoft\Scheduler\Generator\Checkpoint;
 use Yiisoft\Scheduler\Generator\OwnershipStatus;
 use Yiisoft\Scheduler\Generator\ProcessOwner;
@@ -23,8 +24,12 @@ use Yiisoft\Scheduler\TaskContext;
 use Yiisoft\Scheduler\TaskStatus;
 use Yiisoft\Scheduler\Tests\Support\TestClock;
 
+use function function_exists;
 use function hash;
 use function is_array;
+
+use const SIG_DFL;
+use const SIGALRM;
 
 /**
  * What a scheduler does about a schedule being one process's to plan.
@@ -94,6 +99,50 @@ final class ScheduleOwnerTest extends TestCase
 
         $this->assertSame(['held'], $log->getArrayCopy(), 'the loop holds the schedule while it runs');
         $this->assertNull($cache->get(ScheduleOwnership::keyFor('default')), 'handed back once the loop ended');
+    }
+
+    /**
+     * A planner with nothing due for a long while is still heard from inside the owner
+     * replacement window, which is all a process that cannot ask about it has to go by.
+     */
+    public function testALoopWithNothingDueWakesUpToSayItIsStillThere(): void
+    {
+        if (!function_exists('pcntl_alarm')) {
+            $this->markTestSkipped('Ending a loop that overslept needs ext-pcntl.');
+        }
+
+        $cache = new InMemoryCache();
+        $schedule = (new Schedule())
+            ->stateful($cache)
+            ->replaceOwnerAfter(2)
+            ->task(RecurringTask::cron('0 0 1 1 *', static fn() => null));
+
+        $scheduler = new Scheduler([$schedule], new CallableTaskHandler(), new SystemClock());
+        $written = 0;
+
+        // Once to take the schedule on, and again when the loop woke up to say it is there.
+        $cache->whenTouched(
+            ScheduleOwnership::keyFor('default'),
+            static function (string $operation) use (&$written, $scheduler): void {
+                if ('set' === $operation && 2 === ++$written) {
+                    $scheduler->stop();
+                }
+            },
+        );
+
+        $async = pcntl_async_signals(true);
+        pcntl_signal(SIGALRM, static fn() => $scheduler->stop());
+        pcntl_alarm(4);
+
+        try {
+            $scheduler->run(30.0, false);
+        } finally {
+            pcntl_alarm(0);
+            pcntl_signal(SIGALRM, SIG_DFL);
+            pcntl_async_signals($async);
+        }
+
+        $this->assertSame(2, $written, 'the next run is months away, and the window is two seconds');
     }
 
     /**

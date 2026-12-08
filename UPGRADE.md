@@ -12,9 +12,14 @@ application when you upgrade the package from one version to another.
   own, which are each planning a schedule of their own as far as this goes. Where the alternating
   behaviour was what you wanted, give each process a schedule of its own name.
 
-  A daemon killed on another server holds its schedule until the replacement window runs out,
-  a day by default. Set `Schedule::replaceOwnerAfter()` shorter where a faster takeover is worth
-  more than the certainty that the process is gone, keeping it longer than the slowest tick.
+  This is a contract between the processes of one host, not failover between servers. A daemon
+  that was killed is replaced at once where the next process can see that it is gone, which
+  takes ext-posix and the same host, and one that is still there keeps its schedule however
+  long it has had nothing to do. A daemon that cannot be asked about, on a host without
+  ext-posix or on another server sharing the state, holds its schedule until the replacement
+  window runs out, a day by default. Set `Schedule::replaceOwnerAfter()` shorter where a faster
+  takeover is worth more than the certainty that the process is gone, keeping it longer than
+  the slowest tick.
 
 - `Schedule::lock()` takes a `Yiisoft\Scheduler\Lock\LockInterface` rather than a
   `Yiisoft\Mutex\MutexInterface`, so a schedule can be locked without installing yiisoft/mutex.

@@ -138,12 +138,13 @@ final class Schedule
      * Sets how long a process planning this schedule is left after it was last heard from
      * before another process may take the schedule over.
      *
-     * One process plans a schedule at a time. A process that stops hands it back, and one that
-     * is killed on this host is noticed as soon as the next process looks, so this window only
-     * bounds the case neither covers: an owner on another host, or on a host without ext-posix,
-     * that went away without saying so. It has to outlast the longest a tick of this schedule
-     * can take, because a planner still working its way through a tick has not been heard from
-     * either, and replacing it is two processes planning one schedule.
+     * One process plans a schedule at a time. A process that stops hands it back, one that is
+     * killed on this host is noticed as soon as the next process looks, and one that is still
+     * there on this host is never replaced. This window only bounds the case none of those
+     * covers: an owner on another host, or on a host without ext-posix, which cannot be asked
+     * about. It has to outlast the longest a tick of this schedule can take, because a planner
+     * still working its way through a tick has not been heard from either, and replacing it is
+     * two processes planning one schedule.
      *
      * @param DateInterval|int $after The window, as a date interval or a number of seconds.
      */

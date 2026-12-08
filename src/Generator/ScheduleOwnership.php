@@ -36,8 +36,9 @@ use function trim;
  * schedule that is no longer the one the records belong to.
  *
  * An owner that stops releases it. One that is killed leaves the record behind, and the next
- * process takes over as soon as it can prove that process is gone, or once the replacement
- * window has run out where it cannot. Ownership of a schedule is not ownership of a run: taking
+ * process takes over as soon as it can prove that process is gone. An owner it can see is still
+ * there keeps the schedule, and one it cannot ask about is replaced once the replacement window
+ * has run out. Ownership of a schedule is not ownership of a run: taking
  * a schedule over says nothing about the tasks a dead owner had started, which stay claimed
  * until the checkpoint hands them back.
  *
@@ -68,8 +69,9 @@ final class ScheduleOwnership
      * The record this process wrote when it took the schedule on: the owner, the revision and
      * the moment it has held it since. Kept until the schedule is handed back, through being
      * fenced as well, so that what {@see release()} takes away is that record and no other.
+     * The moment it was last written is kept beside them, for {@see renewAt()}.
      *
-     * @var array{owner: string, revision: string, since: string}|null
+     * @var Record|null
      */
     private ?array $acquired = null;
 
@@ -92,7 +94,12 @@ final class ScheduleOwnership
         // A schedule with no state has nowhere to keep an owner, and nothing a second process
         // could read if it had one. Its lock is the whole of its coordination.
         if (null === $this->state) {
-            $this->acquired = ['owner' => ProcessOwner::current(), 'revision' => $revision, 'since' => self::stamp($now)];
+            $this->acquired = [
+                'owner' => ProcessOwner::current(),
+                'revision' => $revision,
+                'since' => self::stamp($now),
+                'seen' => self::stamp($now),
+            ];
 
             return OwnershipStatus::Held;
         }
@@ -113,7 +120,7 @@ final class ScheduleOwnership
             // Carrying on where this process left off, recently enough that the record already
             // says so. A process driven a tick at a time writes nothing to start a tick.
             if ($continuing && !self::isStale($record, $now, $replaceAfter)) {
-                $this->acquired = ['owner' => $me, 'revision' => $revision, 'since' => $record['since']];
+                $this->acquired = $record;
 
                 return OwnershipStatus::Held;
             }
@@ -166,6 +173,10 @@ final class ScheduleOwnership
                 $this->write($record);
             }
 
+            if (null !== $this->acquired) {
+                $this->acquired['seen'] = $record['seen'];
+            }
+
             return OwnershipStatus::Held;
         });
     }
@@ -206,6 +217,27 @@ final class ScheduleOwnership
 
             return $mine;
         });
+    }
+
+    /**
+     * When this process has to be heard from again, while it holds a schedule with a state:
+     * the moment {@see keep()} next writes the record, half the window after it last did. A
+     * planner with nothing due until later than that is woken for it, because a process that
+     * cannot ask whether this one is still there has only the record to go by.
+     */
+    public function renewAt(DateInterval $replaceAfter): ?DateTimeImmutable
+    {
+        if (null === $this->state || null === $this->acquired) {
+            return null;
+        }
+
+        $seen = DateTimeImmutable::createFromFormat('U.u', $this->acquired['seen']);
+
+        if (!$seen instanceof DateTimeImmutable) {
+            return null;
+        }
+
+        return $seen->modify(sprintf('+%d seconds', self::renewAfterSeconds($replaceAfter)));
     }
 
     /** Who the record says is planning the schedule, for a process that is not. */
@@ -281,13 +313,9 @@ final class ScheduleOwnership
     private function takeOver(string $revision, DateTimeImmutable $now, string $since): OwnershipStatus
     {
         $me = ProcessOwner::current();
+        $record = ['owner' => $me, 'revision' => $revision, 'since' => $since, 'seen' => self::stamp($now)];
 
-        $this->write([
-            'owner' => $me,
-            'revision' => $revision,
-            'since' => $since,
-            'seen' => self::stamp($now),
-        ]);
+        $this->write($record);
 
         $written = $this->read();
 
@@ -297,7 +325,7 @@ final class ScheduleOwnership
             return OwnershipStatus::Taken;
         }
 
-        $this->acquired = ['owner' => $me, 'revision' => $revision, 'since' => $since];
+        $this->acquired = $record;
 
         return OwnershipStatus::Held;
     }
@@ -316,7 +344,12 @@ final class ScheduleOwnership
             return true;
         }
 
-        return $now->getTimestamp() - $seen->getTimestamp() >= max(1, intdiv(self::seconds($replaceAfter), 2));
+        return $now->getTimestamp() - $seen->getTimestamp() >= self::renewAfterSeconds($replaceAfter);
+    }
+
+    private static function renewAfterSeconds(DateInterval $replaceAfter): int
+    {
+        return max(1, intdiv(self::seconds($replaceAfter), 2));
     }
 
     /** A window as a whole number of seconds, which is what two moments can be compared by. */
@@ -328,9 +361,11 @@ final class ScheduleOwnership
     }
 
     /**
-     * Whether the process named by a record may be replaced: one proved gone may be replaced at
-     * once, and one that cannot be asked about once the window since it was last heard from has
-     * run out.
+     * Whether the process named by a record may be replaced. One proved gone may be replaced at
+     * once. One known to be there is not replaced however long ago it was heard from: a planner
+     * with nothing due writes nothing while it sleeps, and replacing it would be two processes
+     * planning one schedule. One that cannot be asked about is replaced once the window since
+     * it was last heard from has run out.
      *
      * @param Record $record
      */
@@ -338,6 +373,10 @@ final class ScheduleOwnership
     {
         if (ProcessOwner::isGone($record['owner'])) {
             return true;
+        }
+
+        if (ProcessOwner::isLive($record['owner'])) {
+            return false;
         }
 
         $seen = DateTimeImmutable::createFromFormat('U.u', $record['seen']);

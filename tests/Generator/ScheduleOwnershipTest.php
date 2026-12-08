@@ -15,7 +15,10 @@ use Yiisoft\Scheduler\Tests\Support\InMemoryCache;
 use function function_exists;
 use function is_array;
 use function is_string;
+use function sleep;
 use function sprintf;
+
+use const SIGKILL;
 
 /**
  * Which process plans a schedule.
@@ -128,6 +131,53 @@ final class ScheduleOwnershipTest extends TestCase
         $ownership = new ScheduleOwnership('default', $cache);
 
         $this->assertSame(OwnershipStatus::Held, $ownership->acquire('rev-1', $this->at(), $this->window()));
+    }
+
+    /**
+     * A planner with nothing due sleeps until the next run and writes nothing while it does.
+     * The window bounds the wait for an owner that cannot be asked about, and this one can.
+     */
+    public function testAnOwnerKnownToBeThereIsKeptHoweverLongAgoItWasHeardFrom(): void
+    {
+        $cache = new InMemoryCache();
+        $live = $this->sleepingPid();
+
+        try {
+            $this->plantOwner($cache, 'default', ProcessOwner::host() . '/' . $live, 'rev-1', $this->at());
+
+            $ownership = new ScheduleOwnership('default', $cache);
+            $window = new DateInterval('PT1M');
+
+            $this->assertSame(OwnershipStatus::Taken, $ownership->acquire('rev-1', $this->at('+1 hour'), $window));
+            $this->assertSame(ProcessOwner::host() . '/' . $live, $ownership->holder());
+        } finally {
+            posix_kill($live, SIGKILL);
+            pcntl_waitpid($live, $status);
+        }
+
+        // The same record, once the process it names is gone.
+        $this->assertSame(OwnershipStatus::Held, $ownership->acquire('rev-1', $this->at('+1 hour'), $window));
+    }
+
+    public function testTheOwnerSaysWhenItHasToBeHeardFromAgain(): void
+    {
+        $cache = new InMemoryCache();
+        $ownership = new ScheduleOwnership('default', $cache);
+        $window = new DateInterval('PT1M');
+
+        $this->assertNull($ownership->renewAt($window));
+
+        $ownership->acquire('rev-1', $this->at(), $window);
+
+        $this->assertEquals($this->at('+30 seconds'), $ownership->renewAt($window));
+
+        $ownership->keep('rev-1', $this->at('+40 seconds'), $window);
+
+        $this->assertEquals($this->at('+70 seconds'), $ownership->renewAt($window));
+
+        $ownership->release();
+
+        $this->assertNull($ownership->renewAt($window));
     }
 
     public function testAPlannerThatNeverStartedLeavesNothingBehind(): void
@@ -339,6 +389,29 @@ final class ScheduleOwnershipTest extends TestCase
         }
 
         pcntl_waitpid($pid, $status);
+
+        return $pid;
+    }
+
+    /**
+     * A pid of this host that is a process for as long as the test leaves it one.
+     */
+    private function sleepingPid(): int
+    {
+        if (!function_exists('pcntl_fork') || !function_exists('posix_kill')) {
+            $this->markTestSkipped('A pid known to be there needs ext-pcntl and ext-posix.');
+        }
+
+        $pid = pcntl_fork();
+
+        if (0 === $pid) {
+            sleep(60);
+            exit(0);
+        }
+
+        if (-1 === $pid) {
+            $this->markTestSkipped('This build of PHP cannot fork.');
+        }
 
         return $pid;
     }

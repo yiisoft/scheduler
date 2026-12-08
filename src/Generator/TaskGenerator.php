@@ -225,6 +225,16 @@ final class TaskGenerator
     }
 
     /**
+     * When the process planning this schedule has to be heard from again, so a loop with
+     * nothing due before then wakes up to say so. Null for a schedule this process is not
+     * planning, and for one with no state to say it in.
+     */
+    public function renewOwnershipAt(): ?DateTimeImmutable
+    {
+        return $this->owned ? $this->ownership->renewAt($this->schedule->getReplaceOwnerAfter()) : null;
+    }
+
+    /**
      * Whether the schedule is still this process's to plan, asked again rather than remembered.
      *
      * A run claimed as the generator was drained may then wait for a process slot, and the

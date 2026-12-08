@@ -497,20 +497,28 @@ final class Scheduler
 
     /**
      * How long the loop may idle before the next tick: the time to the soonest pending run,
-     * or the configured fallback when no schedule reports one.
+     * or the configured fallback when no schedule reports one. Never past the moment a
+     * schedule this process is planning has to be heard from again: the tick that follows is
+     * what writes it down, and a planner asleep for longer than the owner replacement window
+     * reads as gone to a process that cannot ask about it.
      */
     private function computeSleep(float $fallback): float
     {
         $next = $this->nextRunDate();
+        $now = (float) $this->clock->now()->format('U.u');
+        $sleep = null === $next ? $fallback : max(0.0, (float) $next->format('U.u') - $now);
 
-        if (null === $next) {
-            return $fallback;
+        foreach ($this->generators as $generator) {
+            $renewAt = $generator->renewOwnershipAt();
+
+            // One already behind is left to the tick: waking for it at once, over and over,
+            // would spin for as long as that tick cannot take the schedule lock.
+            if (null !== $renewAt && (float) $renewAt->format('U.u') > $now) {
+                $sleep = min($sleep, (float) $renewAt->format('U.u') - $now);
+            }
         }
 
-        return max(
-            0.0,
-            (float) $next->format('U.u') - (float) $this->clock->now()->format('U.u'),
-        );
+        return $sleep;
     }
 
     /**
