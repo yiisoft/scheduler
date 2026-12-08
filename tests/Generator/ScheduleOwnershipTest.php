@@ -180,6 +180,40 @@ final class ScheduleOwnershipTest extends TestCase
         $this->assertSame('rev-1', $this->plantedRevision($cache, 'default'));
     }
 
+    /**
+     * A process fenced by its own tasks changing still wrote the record the state holds, and
+     * it is that process's to take away when it stops.
+     */
+    public function testAnOwnerFencedByItsOwnTasksStillHandsTheScheduleBack(): void
+    {
+        $cache = new InMemoryCache();
+        $ownership = new ScheduleOwnership('default', $cache);
+
+        $ownership->acquire('rev-1', $this->at(), $this->window());
+        $ownership->keep('rev-2', $this->at('+1 minute'), $this->window());
+        $ownership->release();
+
+        $this->assertNull($ownership->holder());
+    }
+
+    public function testAFencedOwnerLeavesTheRecordOfItsReplacementAlone(): void
+    {
+        $cache = new InMemoryCache();
+        $ownership = new ScheduleOwnership('default', $cache);
+
+        $ownership->acquire('rev-1', $this->at(), $this->window());
+        $ownership->keep('rev-2', $this->at('+1 minute'), $this->window());
+
+        // Another planner of this process took the schedule over with the tasks as they are now.
+        $replacement = new ScheduleOwnership('default', $cache);
+        $replacement->acquire('rev-2', $this->at('+1 minute'), $this->window());
+
+        $ownership->release();
+
+        $this->assertSame(ProcessOwner::current(), $ownership->holder());
+        $this->assertSame('rev-2', $this->plantedRevision($cache, 'default'));
+    }
+
     public function testAnOwnerTakenOverByAProcessPlanningTheSameTasksPlansNothing(): void
     {
         $cache = new InMemoryCache();

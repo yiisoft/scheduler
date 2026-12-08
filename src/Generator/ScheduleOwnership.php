@@ -64,8 +64,14 @@ final class ScheduleOwnership
      */
     private const WRITE_LOCK_TIMEOUT_SECONDS = 10;
 
-    /** The revision this process took the schedule on with, while it holds it. */
-    private ?string $pinned = null;
+    /**
+     * The record this process wrote when it took the schedule on: the owner, the revision and
+     * the moment it has held it since. Kept until the schedule is handed back, through being
+     * fenced as well, so that what {@see release()} takes away is that record and no other.
+     *
+     * @var array{owner: string, revision: string, since: string}|null
+     */
+    private ?array $acquired = null;
 
     public function __construct(
         private readonly string $scheduleName,
@@ -86,7 +92,7 @@ final class ScheduleOwnership
         // A schedule with no state has nowhere to keep an owner, and nothing a second process
         // could read if it had one. Its lock is the whole of its coordination.
         if (null === $this->state) {
-            $this->pinned = $revision;
+            $this->acquired = ['owner' => ProcessOwner::current(), 'revision' => $revision, 'since' => self::stamp($now)];
 
             return OwnershipStatus::Held;
         }
@@ -107,7 +113,7 @@ final class ScheduleOwnership
             // Carrying on where this process left off, recently enough that the record already
             // says so. A process driven a tick at a time writes nothing to start a tick.
             if ($continuing && !self::isStale($record, $now, $replaceAfter)) {
-                $this->pinned = $revision;
+                $this->acquired = ['owner' => $me, 'revision' => $revision, 'since' => $record['since']];
 
                 return OwnershipStatus::Held;
             }
@@ -121,15 +127,15 @@ final class ScheduleOwnership
      */
     public function keep(string $revision, DateTimeImmutable $now, DateInterval $replaceAfter): OwnershipStatus
     {
+        $changed = null !== $this->acquired && $this->acquired['revision'] !== $revision;
+
         if (null === $this->state) {
-            return null === $this->pinned || $this->pinned === $revision
-                ? OwnershipStatus::Held
-                : OwnershipStatus::Fenced;
+            return $changed ? OwnershipStatus::Fenced : OwnershipStatus::Held;
         }
 
-        if (null !== $this->pinned && $this->pinned !== $revision) {
-            $this->pinned = null;
-
+        // What was acquired is kept: the record in the state may still be the one this process
+        // wrote, and release() is what takes it away.
+        if ($changed) {
             return OwnershipStatus::Fenced;
         }
 
@@ -141,15 +147,13 @@ final class ScheduleOwnership
             // either way the schedule this process took on is not the one the records belong
             // to now, and nothing worked out from it may be handed out.
             if (null !== $record && $record['revision'] !== $revision) {
-                $this->pinned = null;
-
                 return OwnershipStatus::Fenced;
             }
 
             // Gone, or another process's with the same tasks: this one may take it back where
             // that process is gone too, and plans nothing while it is not.
             if (null === $record || $record['owner'] !== $me) {
-                $this->pinned = null;
+                $this->acquired = null;
 
                 return $this->acquireUnderLock($revision, $now, $replaceAfter, $record);
             }
@@ -167,25 +171,34 @@ final class ScheduleOwnership
     }
 
     /**
-     * Hands the schedule back, where this process is the one holding it.
+     * Hands the schedule back, where the record is still the one this process wrote.
      */
     public function release(): void
     {
-        // Nothing of this process's to hand back: it never took the schedule on, or it was
-        // fenced or replaced, in which case the record belongs to whoever holds it now.
-        if (null === $this->pinned) {
+        $acquired = $this->acquired;
+
+        // Nothing of this process's to hand back: it never took the schedule on.
+        if (null === $acquired) {
             return;
         }
 
-        $this->pinned = null;
+        $this->acquired = null;
 
         if (null === $this->state) {
             return;
         }
 
-        $this->exclusively(function (): bool {
+        $this->exclusively(function () use ($acquired): bool {
             $record = $this->read();
-            $mine = null !== $record && $record['owner'] === ProcessOwner::current();
+
+            // The record of a replacement differs in at least one of the three, whether it is
+            // another process or another planner of this one, and is left where it is. A
+            // forked child is not the process that wrote it either.
+            $mine = null !== $record
+                && $record['owner'] === ProcessOwner::current()
+                && $record['owner'] === $acquired['owner']
+                && $record['revision'] === $acquired['revision']
+                && $record['since'] === $acquired['since'];
 
             if ($mine) {
                 $this->delete();
@@ -279,12 +292,12 @@ final class ScheduleOwnership
         $written = $this->read();
 
         if (null === $written || $written['owner'] !== $me) {
-            $this->pinned = null;
+            $this->acquired = null;
 
             return OwnershipStatus::Taken;
         }
 
-        $this->pinned = $revision;
+        $this->acquired = ['owner' => $me, 'revision' => $revision, 'since' => $since];
 
         return OwnershipStatus::Held;
     }
