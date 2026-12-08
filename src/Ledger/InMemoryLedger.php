@@ -116,22 +116,37 @@ final class InMemoryLedger implements LedgerCommandInterface, LedgerQueryInterfa
             );
         }
 
-        return $this->transition(
+        $result = $this->transition(
             $identity,
             $authority,
-            true,
+            // Not refused once terminal: a worker that is quick about it reports what the work
+            // came to before the planner that started it has written the launch down, and a
+            // receipt turned away for that would leave a process nobody is accounting for.
+            false,
             // Claimed first. A claim is the right to launch, and an execution launched
-            // without taking it is the race the claim exists to settle.
-            static fn(ExecutionRecord $record): bool => ExecutionPhase::Claimed === $record->phase
+            // without taking it is the race the claim exists to settle. One receipt for each
+            // claim, whether or not the outcome got there ahead of it.
+            static fn(ExecutionRecord $record): bool => null !== $record->claimedAt
+                && (ExecutionPhase::Claimed === $record->phase || $record->isTerminal())
                 && LaunchFact::None === $record->launch
                 && !$record->holdsProcess(),
             static fn(ExecutionRecord $record): ExecutionRecord => self::with(
                 $record,
-                phase: ExecutionPhase::Launched,
+                // An outcome already in stays the phase: the receipt says what was launched,
+                // not that the work is still to be heard from.
+                phase: $record->isTerminal() ? ExecutionPhase::Terminal : ExecutionPhase::Launched,
                 launch: $launch,
                 process: $process,
             ),
         );
+
+        // A receipt the record has no room for is refused as what it is to the caller: the
+        // work is finished, which says more than that the phase was not the one asked for.
+        if (TransitionStatus::PhaseNotAllowed === $result->status && true === $result->record?->isTerminal()) {
+            return TransitionResult::alreadyTerminal($result->record);
+        }
+
+        return $result;
     }
 
     public function recordOutcome(
@@ -204,10 +219,13 @@ final class InMemoryLedger implements LedgerCommandInterface, LedgerQueryInterfa
                 claimedAt: null,
                 clearClaimedAt: true,
                 // A previous attempt that started, or that may have, is the whole reason this
-                // is worth recording: the work may be about to happen for the second time.
+                // is worth recording: the work may be about to happen for the second time. A
+                // claim nothing was said about afterwards is one that may have: it is what a
+                // planner leaves that stopped between starting the worker and writing it down.
                 mayHaveRunBefore: $record->mayHaveRunBefore
                     || LaunchFact::Started === $record->launch
-                    || LaunchFact::Unknown === $record->launch,
+                    || LaunchFact::Unknown === $record->launch
+                    || (null !== $record->claimedAt && LaunchFact::None === $record->launch),
             ),
         );
     }

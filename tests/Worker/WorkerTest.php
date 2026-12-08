@@ -214,7 +214,7 @@ final class WorkerTest extends TestCase
     {
         return $this->ledger->admit(
             new ExecutionIdentity('default', 'report', new DateTimeImmutable('2026-01-01 00:01:00+00:00')),
-            $this->schedule()->revision(),
+            $this->schedule()->getRevision(),
             $this->clock->now(),
             $this->clock->now()->modify('+1 hour'),
         );

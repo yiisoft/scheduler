@@ -34,6 +34,7 @@ final class Schedule
     private ?CacheInterface $state = null;
     /** @var (LedgerCommandInterface&LedgerQueryInterface)|null A nullable intersection is PHP 8.2. */
     private ?LedgerCommandInterface $ledger = null;
+    private ?string $revision = null;
     private bool $onlyLastMissedRun = false;
     private ?DateInterval $reclaimAfter = null;
     /** @var list<callable(TaskContext, RecurringTask): void> */
@@ -82,27 +83,6 @@ final class Schedule
         return $this->tasks[$id] ?? null;
     }
 
-    /**
-     * Each task's id and definition as one hash. Occurrences are admitted under it, and a
-     * worker runs one only under a schedule with the same revision. Definitions are included
-     * because a task given its own id with {@see RecurringTask::withId()} keeps it when changed.
-     */
-    public function revision(): string
-    {
-        $described = array_map(
-            static fn(RecurringTask $task): string => sprintf(
-                '%d:%s:%d:%s',
-                strlen($task->getId()),
-                $task->getId(),
-                strlen($task->getDefinition()),
-                $task->getDefinition(),
-            ),
-            $this->tasks(),
-        );
-
-        return hash('xxh3', implode(',', $described));
-    }
-
     public function getName(): string
     {
         return $this->name;
@@ -132,6 +112,34 @@ final class Schedule
     public function ledger(LedgerCommandInterface&LedgerQueryInterface $ledger): static
     {
         $this->ledger = $ledger;
+
+        return $this;
+    }
+
+    /**
+     * Names the deployed code and configuration this schedule is planned from, which is the
+     * revision every occurrence is admitted under.
+     *
+     * Without it the revision is worked out from the tasks: their identifiers and what
+     * {@see RecurringTask::getDefinition()} says of them. That is as much as the schedule can
+     * see of itself, and it falls short in two places. A closure is described by the file and
+     * line it was written at, so the same release installed under two paths gives two
+     * revisions, and a closure whose body changed without moving gives the one it had. A
+     * command or a service named by a string is described by that string, whatever the code
+     * behind the name has become.
+     *
+     * An application that knows what it deployed says so here: a release tag, a commit, a
+     * build number, with whatever identifies the configuration if that changes apart from the
+     * code. The value is recorded as given. Every host of one deployment then admits under one
+     * revision, and a new deployment admits under another.
+     */
+    public function revision(string $revision): static
+    {
+        if ('' === $revision) {
+            throw new Exception\LogicException('The revision of a schedule must not be empty.');
+        }
+
+        $this->revision = $revision;
 
         return $this;
     }
@@ -248,6 +256,32 @@ final class Schedule
     public function getLedger(): ?LedgerCommandInterface
     {
         return $this->ledger;
+    }
+
+    /**
+     * The revision occurrences are admitted under, and the one a worker has to find the
+     * schedule at to run one of them: the one given with {@see revision()}, or else each
+     * task's id and definition as one hash. Definitions are included because a task given its
+     * own id with {@see RecurringTask::withId()} keeps it when changed.
+     */
+    public function getRevision(): string
+    {
+        if (null !== $this->revision) {
+            return $this->revision;
+        }
+
+        $described = array_map(
+            static fn(RecurringTask $task): string => sprintf(
+                '%d:%s:%d:%s',
+                strlen($task->getId()),
+                $task->getId(),
+                strlen($task->getDefinition()),
+                $task->getDefinition(),
+            ),
+            $this->tasks(),
+        );
+
+        return hash('xxh3', implode(',', $described));
     }
 
     /**

@@ -84,7 +84,7 @@ final class Worker
         $loaded = $schedule($identity->source);
         $task = $loaded?->getTask($identity->taskId);
 
-        if (null === $loaded || null === $task || $loaded->revision() !== $envelope->sourceRevision) {
+        if (null === $loaded || null === $task || $loaded->getRevision() !== $envelope->sourceRevision) {
             $this->logger->warning(
                 'Worker for task {task} of schedule {schedule}, attempt {attempt}, refused: the configuration'
                 . ' loaded is not the revision the occurrence was admitted under.',

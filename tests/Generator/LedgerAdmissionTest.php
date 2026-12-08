@@ -6,6 +6,7 @@ namespace Yiisoft\Scheduler\Tests\Generator;
 
 use DateTimeImmutable;
 use PHPUnit\Framework\TestCase;
+use Yiisoft\Scheduler\Exception\LogicException;
 use Yiisoft\Scheduler\Exception\RuntimeException;
 use Yiisoft\Scheduler\Handler\CallableTaskHandler;
 use Yiisoft\Scheduler\Ledger\ExecutionIdentity;
@@ -22,6 +23,7 @@ use Yiisoft\Scheduler\Ledger\TransitionResult;
 use Yiisoft\Scheduler\RecurringTask;
 use Yiisoft\Scheduler\Schedule;
 use Yiisoft\Scheduler\Scheduler;
+use Yiisoft\Scheduler\TaskContext;
 use Yiisoft\Scheduler\Tests\Support\InMemoryCache;
 use Yiisoft\Scheduler\Tests\Support\TestClock;
 
@@ -78,6 +80,63 @@ final class LedgerAdmissionTest extends TestCase
             $ledger->unresolved('default', 10),
             'the checkpoint never moved past the occurrence that was not recorded',
         );
+    }
+
+    public function testAnOccurrenceTheLedgerCouldNotRecordIsOfferedAgainByTheSameScheduler(): void
+    {
+        $clock = new TestClock();
+        $ledger = new InMemoryLedger();
+        $ran = [];
+        $task = RecurringTask::every(60, static function (TaskContext $context) use (&$ran): void {
+            $ran[] = $context->triggeredAt;
+        })->withId('report');
+
+        $schedule = $this->schedule(new InMemoryCache(), $ledger, $task);
+        $scheduler = new Scheduler([$schedule], new CallableTaskHandler(), $clock);
+        $scheduler->tick();
+        $clock->advance('+1 minute');
+        $due = $clock->now();
+
+        // The store is down for one tick of a scheduler that outlives it.
+        $schedule->ledger(new UnwritableLedger());
+
+        try {
+            $scheduler->tick();
+            $this->fail('A ledger that cannot be written to is the tick\'s to report.');
+        } catch (RuntimeException) {
+        }
+
+        $schedule->ledger($ledger);
+        $scheduler->tick();
+
+        $this->assertEquals([$due], $ran, 'the occurrence was not walked past while the store was down');
+        $this->assertNotNull($ledger->find(new ExecutionIdentity('default', 'report', $due)));
+    }
+
+    public function testARevisionTheApplicationNamesIsTheOneRecorded(): void
+    {
+        $clock = new TestClock();
+        $ledger = new InMemoryLedger();
+        $task = RecurringTask::every(60, [self::class, 'reportDaily'])->withId('daily');
+        $schedule = $this->schedule(new InMemoryCache(), $ledger, $task)->revision('release-41');
+
+        $scheduler = new Scheduler([$schedule], new CallableTaskHandler(), $clock);
+        $scheduler->tick();
+        $clock->advance('+1 minute');
+        $scheduler->tick();
+
+        $admitted = $ledger->unresolved('default', 1);
+
+        $this->assertCount(1, $admitted);
+        $this->assertSame('release-41', $admitted[0]->sourceRevision);
+    }
+
+    public function testARevisionIsNotEmpty(): void
+    {
+        $this->expectException(LogicException::class);
+        $this->expectExceptionMessage('The revision of a schedule must not be empty.');
+
+        (new Schedule())->revision('');
     }
 
     public function testASkippedMissedRunIsNotAdmitted(): void

@@ -184,7 +184,7 @@ final class WorkerProcessTest extends TestCase
         // Another planner reached the same occurrence first.
         $schedule = $scheduler->getSchedules()['default'];
         $identity = new ExecutionIdentity('default', 'state', $clock->now());
-        $record = $this->ledger()->admit($identity, $schedule->revision(), $clock->now(), $clock->now()->modify('+1 hour'));
+        $record = $this->ledger()->admit($identity, $schedule->getRevision(), $clock->now(), $clock->now()->modify('+1 hour'));
         $this->ledger()->claim($identity, $record->authority, $clock->now());
 
         $scheduler->tick(true);

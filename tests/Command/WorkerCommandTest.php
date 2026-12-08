@@ -40,7 +40,7 @@ final class WorkerCommandTest extends TestCase
             })->withId('report'));
 
         $identity = new ExecutionIdentity('default', 'report', new DateTimeImmutable('2026-01-01 00:01:00+00:00'));
-        $record = $ledger->admit($identity, $schedule->revision(), $clock->now(), $clock->now()->modify('+1 hour'));
+        $record = $ledger->admit($identity, $schedule->getRevision(), $clock->now(), $clock->now()->modify('+1 hour'));
         $ledger->claim($identity, $record->authority, $clock->now());
         $launch = $ledger->recordLaunch(
             $identity,
@@ -73,7 +73,7 @@ final class WorkerCommandTest extends TestCase
         $schedule = (new Schedule())->task(RecurringTask::cron('* * * * *', static fn() => null)->withId('report'));
         $record = (new InMemoryLedger())->admit(
             new ExecutionIdentity('default', 'report', new DateTimeImmutable('2026-01-01 00:01:00+00:00')),
-            $schedule->revision(),
+            $schedule->getRevision(),
             new DateTimeImmutable(),
             new DateTimeImmutable('+1 hour'),
         );
