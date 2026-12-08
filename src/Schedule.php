@@ -28,6 +28,8 @@ final class Schedule
     private ?CacheInterface $state = null;
     private bool $onlyLastMissedRun = false;
     private ?DateInterval $reclaimAfter = null;
+    private ?DateInterval $replaceOwnerAfter = null;
+    private ?string $revision = null;
     /** @var list<callable(TaskContext, RecurringTask): void> */
     private array $beforeListeners = [];
     /** @var list<callable(TaskContext, RecurringTask, mixed): void> */
@@ -131,6 +133,71 @@ final class Schedule
     public function getReclaimAfter(): DateInterval
     {
         return $this->reclaimAfter ??= new DateInterval('P1D');
+    }
+
+    /**
+     * Sets how long a process planning this schedule is left after it was last heard from
+     * before another process may take the schedule over.
+     *
+     * One process plans a schedule at a time. A process that stops hands it back, one that is
+     * killed on this host is noticed as soon as the next process looks, and one that is still
+     * there on this host is never replaced. This window only bounds the case none of those
+     * covers: an owner on another host, or on a host without ext-posix, which cannot be asked
+     * about. It has to outlast the longest a tick of this schedule can take, because a planner
+     * still working its way through a tick has not been heard from either, and replacing it is
+     * two processes planning one schedule.
+     *
+     * @param DateInterval|int $after The window, as a date interval or a number of seconds.
+     */
+    public function replaceOwnerAfter(DateInterval|int $after): static
+    {
+        if (is_int($after)) {
+            $after = new DateInterval(sprintf('PT%dS', max(0, $after)));
+        }
+
+        // A window of nothing would hand the schedule to whichever process looked last, which
+        // is the second planner it exists to prevent.
+        $epoch = new DateTimeImmutable('@0');
+
+        if ($epoch->add($after) <= $epoch) {
+            throw new Exception\LogicException('The owner replacement window must be greater than zero.');
+        }
+
+        $this->replaceOwnerAfter = $after;
+
+        return $this;
+    }
+
+    public function getReplaceOwnerAfter(): DateInterval
+    {
+        return $this->replaceOwnerAfter ??= new DateInterval('P1D');
+    }
+
+    /**
+     * Names the revision of the application this schedule was built from: a release, a commit,
+     * the hash of a configuration file.
+     *
+     * A process plans a schedule under one revision, and is fenced once the record of the
+     * schedule holds another. Left unset, the revision is worked out from the tasks, as their
+     * identifiers together with the trigger and the task to run of each, and from
+     * {@see processOnlyLastMissedRun()}, {@see reclaimAfter()} and {@see replaceOwnerAfter()}.
+     * That cannot see what is behind a task: the body of a closure, the code of a command.
+     * Set, it stands for all of it and nothing is worked out.
+     */
+    public function revision(string $revision): static
+    {
+        if ('' === $revision) {
+            throw new Exception\LogicException('The schedule revision must not be empty.');
+        }
+
+        $this->revision = $revision;
+
+        return $this;
+    }
+
+    public function getRevision(): ?string
+    {
+        return $this->revision;
     }
 
     /**

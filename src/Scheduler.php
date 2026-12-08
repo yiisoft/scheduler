@@ -16,12 +16,14 @@ use Yiisoft\Scheduler\Event\PreRunEvent;
 use Yiisoft\Scheduler\Exception\LockTimeoutException;
 use Yiisoft\Scheduler\Exception\LogicException;
 use Yiisoft\Scheduler\Exception\RuntimeException;
+use Yiisoft\Scheduler\Generator\ScheduleOwnership;
 use Yiisoft\Scheduler\Generator\TaskGenerator;
 use Yiisoft\Scheduler\Handler\TaskHandlerInterface;
 
 use function array_key_exists;
 use function array_keys;
 use function array_slice;
+use function array_sum;
 use function array_map;
 use function cli_set_process_title;
 use function count;
@@ -103,17 +105,27 @@ final class Scheduler
     ) {
         $this->logger = $logger ?? new NullLogger();
 
+        /** @var array<string, string> $names Canonical name to the name as it was spelled. */
+        $names = [];
+
         foreach ($schedules as $schedule) {
             $name = $schedule->getName();
+            $canonical = ScheduleOwnership::canonical($name);
 
             // Schedules are addressed by name, in the checkpoint cache key as well, so two of
             // them sharing one would quietly discard a schedule and mix up their positions.
-            if (array_key_exists($name, $this->generators)) {
-                throw new LogicException(
-                    sprintf('A schedule named "%s" is already registered in the scheduler.', $name),
-                );
+            // Two spellings of one name share the owner record and those keys just the same.
+            if (array_key_exists($canonical, $names)) {
+                throw new LogicException($names[$canonical] === $name
+                    ? sprintf('A schedule named "%s" is already registered in the scheduler.', $name)
+                    : sprintf(
+                        'A schedule named "%s" is already registered in the scheduler as "%s".',
+                        $name,
+                        $names[$canonical],
+                    ));
             }
 
+            $names[$canonical] = $name;
             $this->generators[$name] = new TaskGenerator($schedule, $clock);
         }
     }
@@ -136,116 +148,25 @@ final class Scheduler
      */
     public function tick(bool $concurrent = false, ?int $maxProcesses = null): int
     {
-        if (!$concurrent || !self::supportsForking()) {
-            $count = 0;
-            $failure = null;
-
-            // A failing task must not take the rest of the tick with it: thrown from here, the
-            // error would leave its own run unrecorded and the tasks behind it not started, so
-            // a process started anew for every tick would retry that one task forever and never
-            // get to the others. Collect the first failure and report it once all of them ran.
-            foreach ($this->generators as $generator) {
-                try {
-                    foreach ($generator->getTasks() as $context => $task) {
-                        ++$count;
-
-                        try {
-                            $status = $this->runTask($task, $context);
-                        } catch (Throwable $error) {
-                            $status = TaskStatus::Failed;
-                            $failure = $this->firstFailure($failure, $error);
-                        }
-
-                        // Recorded after the run, so a checkpoint that cannot be written is
-                        // reported behind the task's own failure rather than instead of it.
-                        try {
-                            $this->resolve($context, $status);
-                        } catch (Throwable $error) {
-                            $failure = $this->firstFailure($failure, $error);
-                        }
-                    }
-                } catch (Throwable $error) {
-                    // The schedule itself failed, e.g. its checkpoint could not be persisted.
-                    // A task failure collected before it stays the one thrown.
-                    $failure = $this->firstFailure($failure, $error);
-                }
-            }
-
-            if (null !== $failure) {
-                throw $failure;
-            }
-
-            return $count;
-        }
-
-        $due = [];
-        $failure = null;
-
-        // As above, a schedule that fails keeps neither the other schedules nor its own runs
-        // emitted so far from being started.
-        foreach ($this->generators as $generator) {
-            try {
-                foreach ($generator->getTasks() as $context => $task) {
-                    $due[] = [$task, $context];
-                }
-            } catch (Throwable $error) {
-                $failure = $this->firstFailure($failure, $error);
+        try {
+            return $this->tickOnce($concurrent, $maxProcesses);
+        } finally {
+            // A process driven one tick at a time is done with its schedules as the tick ends.
+            // A schedule left held would keep the next process out of it until the window the
+            // schedule allows for replacing an owner had run out. The loop keeps them instead,
+            // which is the whole point of holding them in the first place.
+            if (!$this->looping) {
+                $this->disownAll();
             }
         }
-
-        // Draining the generators claimed every one of these runs, so a task that fails to start
-        // must not abort the ones behind it: their claims would be left with nobody to resolve
-        // them. A stop is different — there the runs nobody got to are given back above.
-        foreach ($due as $index => [$task, $context]) {
-            try {
-                if (!$this->awaitFreeSlot($maxProcesses, $failure)) {
-                    $pending = array_slice($due, $index);
-
-                    $this->logger->warning(
-                        'Stopping, {count} due task(s) of this tick are given back to the schedule.',
-                        ['count' => count($pending)],
-                    );
-
-                    foreach ($pending as [, $unstarted]) {
-                        try {
-                            $this->release($unstarted);
-                        } catch (Throwable $error) {
-                            $failure = $this->firstFailure($failure, $error);
-                        }
-                    }
-
-                    break;
-                }
-
-                // The claim was made as the generator was drained; the wait above must not
-                // count against the window that decides when another process may take the run.
-                // A wait that outlasted the claim is also how the run stops being this
-                // process's to start, and starting it then would be the second time it ran.
-                if (!$this->markStarted($context)) {
-                    $this->logger->warning(
-                        'Task {task} of schedule {schedule} was taken over while it waited for a'
-                        . ' process slot, so it is not started here.',
-                        ['task' => $context->taskId, 'schedule' => $context->scheduleName],
-                    );
-
-                    continue;
-                }
-
-                $this->forkTask($task, $context, $failure);
-            } catch (Throwable $error) {
-                $failure = $this->firstFailure($failure, $error);
-            }
-        }
-
-        if (null !== $failure) {
-            throw $failure;
-        }
-
-        return count($due);
     }
 
     /**
      * The soonest pending run across all schedules, if any.
+     *
+     * A schedule another process is planning has none to report here. Asking does not keep a
+     * schedule: one this scheduler was not planning already is free again by the time this
+     * returns.
      */
     public function nextRunDate(): ?DateTimeImmutable
     {
@@ -297,6 +218,10 @@ final class Scheduler
                     break;
                 }
 
+                if ($this->isFenced()) {
+                    break;
+                }
+
                 $sleep = $this->computeSleep($sleepSeconds);
 
                 if ($sleep > 0) {
@@ -315,6 +240,10 @@ final class Scheduler
             } catch (Throwable $error) {
                 $failure = $this->firstFailure($failure, $error);
             } finally {
+                // After the children, so that what became of them is recorded while this
+                // process is still the one the schedule belongs to.
+                $this->disownAll();
+
                 // The stop request ends this run only; left in place it would keep every later
                 // run() from entering the loop at all. Cleared last, so a second request
                 // arriving while the children are being stopped is spent on this run too.
@@ -397,6 +326,203 @@ final class Scheduler
         );
     }
 
+    private function tickOnce(bool $concurrent, ?int $maxProcesses): int
+    {
+        if (!$concurrent || !self::supportsForking()) {
+            $count = 0;
+            $failure = null;
+
+            // A failing task must not take the rest of the tick with it: thrown from here, the
+            // error would leave its own run unrecorded and the tasks behind it not started, so
+            // a process started anew for every tick would retry that one task forever and never
+            // get to the others. Collect the first failure and report it once all of them ran.
+            foreach ($this->generators as $generator) {
+                try {
+                    foreach ($generator->getTasks() as $context => $task) {
+                        ++$count;
+
+                        try {
+                            $status = $this->runTask($task, $context);
+                        } catch (Throwable $error) {
+                            $status = TaskStatus::Failed;
+                            $failure = $this->firstFailure($failure, $error);
+                        }
+
+                        // Recorded after the run, so a checkpoint that cannot be written is
+                        // reported behind the task's own failure rather than instead of it.
+                        try {
+                            $this->resolve($context, $status);
+                        } catch (Throwable $error) {
+                            $failure = $this->firstFailure($failure, $error);
+                        }
+                    }
+                } catch (Throwable $error) {
+                    // The schedule itself failed, e.g. its checkpoint could not be persisted.
+                    // A task failure collected before it stays the one thrown.
+                    $failure = $this->firstFailure($failure, $error);
+                }
+
+                $this->reportTakeover($generator);
+            }
+
+            if (null !== $failure) {
+                throw $failure;
+            }
+
+            return $count;
+        }
+
+        $due = [];
+        $failure = null;
+
+        // As above, a schedule that fails keeps neither the other schedules nor its own runs
+        // emitted so far from being started.
+        foreach ($this->generators as $generator) {
+            try {
+                foreach ($generator->getTasks() as $context => $task) {
+                    $due[] = [$task, $context];
+                }
+            } catch (Throwable $error) {
+                $failure = $this->firstFailure($failure, $error);
+            }
+
+            $this->reportTakeover($generator);
+        }
+
+        // Draining the generators claimed every one of these runs, so a task that fails to start
+        // must not abort the ones behind it: their claims would be left with nobody to resolve
+        // them. A stop is different — there the runs nobody got to are given back above.
+        foreach ($due as $index => [$task, $context]) {
+            try {
+                if (!$this->awaitFreeSlot($maxProcesses, $failure)) {
+                    $pending = array_slice($due, $index);
+
+                    $this->logger->warning(
+                        'Stopping, {count} due task(s) of this tick are given back to the schedule.',
+                        ['count' => count($pending)],
+                    );
+
+                    foreach ($pending as [, $unstarted]) {
+                        try {
+                            $this->release($unstarted);
+                        } catch (Throwable $error) {
+                            $failure = $this->firstFailure($failure, $error);
+                        }
+                    }
+
+                    break;
+                }
+
+                // The claim was made as the generator was drained; the wait above must not
+                // count against the window that decides when another process may take the run.
+                // A wait that outlasted the claim is also how the run stops being this
+                // process's to start, and starting it then would be the second time it ran.
+                // The schedule can change hands, or change under this process, during the same
+                // wait: that is asked in the same step, and the run is then given back.
+                if (!$this->markStarted($context)) {
+                    $this->logger->warning(
+                        'Task {task} of schedule {schedule} is not started here: the run was taken'
+                        . ' over, or the schedule stopped being this process\'s to plan, while it'
+                        . ' waited for a process slot.',
+                        ['task' => $context->taskId, 'schedule' => $context->scheduleName],
+                    );
+
+                    continue;
+                }
+
+                $this->forkTask($task, $context, $failure);
+            } catch (Throwable $error) {
+                $failure = $this->firstFailure($failure, $error);
+            }
+        }
+
+        if (null !== $failure) {
+            throw $failure;
+        }
+
+        return count($due);
+    }
+
+    /**
+     * Says what a tick that took a schedule on found claimed and unresolved, and what it did
+     * about each: nothing of it is waited for, and a run left unmade because it was admitted
+     * under another revision is not left unsaid.
+     */
+    private function reportTakeover(TaskGenerator $generator): void
+    {
+        $found = $generator->claimsFoundOnTakeover();
+
+        if (null === $found || 0 === array_sum($found)) {
+            return;
+        }
+
+        $message = 'Schedule {schedule} was taken on with claimed runs nobody resolved: {reclaimable} taken'
+            . ' back now, {live} left to a process that is still there, {unknown} left until the reclaim'
+            . ' window runs out, {otherRevision} admitted under another revision and left as they are.';
+        $context = ['schedule' => $generator->getSchedule()->getName()] + $found;
+
+        try {
+            if ($found['otherRevision'] > 0) {
+                $this->logger->warning($message, $context);
+            } else {
+                $this->logger->info($message, $context);
+            }
+        } catch (Throwable) {
+            // Nowhere left to say so, and no reason to fail a tick over.
+        }
+    }
+
+    /**
+     * Hands every schedule back for the next process to plan.
+     */
+    private function disownAll(): void
+    {
+        foreach ($this->generators as $generator) {
+            try {
+                $generator->disown();
+            } catch (Throwable $error) {
+                // Letting go of a schedule is not work to fail a run over: the record is left
+                // behind and the next process replaces it once the window runs out.
+                try {
+                    $this->logger->error(
+                        'Unable to hand schedule "{schedule}" back: {error}',
+                        [
+                            'schedule' => $generator->getSchedule()->getName(),
+                            'error' => $error->getMessage(),
+                            'exception' => $error,
+                        ],
+                    );
+                } catch (Throwable) {
+                    // Nowhere left to say so.
+                }
+            }
+        }
+    }
+
+    /**
+     * Whether every schedule has changed under this process since it took them on. There is
+     * nothing left for the loop to plan once they have, and what it worked out before came
+     * from schedules the records no longer belong to.
+     */
+    private function isFenced(): bool
+    {
+        if ([] === $this->generators) {
+            return false;
+        }
+
+        foreach ($this->generators as $generator) {
+            if (!$generator->isFenced()) {
+                return false;
+            }
+        }
+
+        $this->logger->warning(
+            'The scheduler stopped: the tasks of every schedule it was given changed under it.',
+        );
+
+        return true;
+    }
+
     private static function supportsForking(): bool
     {
         return extension_loaded('pcntl') && function_exists('pcntl_fork');
@@ -404,20 +530,28 @@ final class Scheduler
 
     /**
      * How long the loop may idle before the next tick: the time to the soonest pending run,
-     * or the configured fallback when no schedule reports one.
+     * or the configured fallback when no schedule reports one. Never past the moment a
+     * schedule this process is planning has to be heard from again: the tick that follows is
+     * what writes it down, and a planner asleep for longer than the owner replacement window
+     * reads as gone to a process that cannot ask about it.
      */
     private function computeSleep(float $fallback): float
     {
         $next = $this->nextRunDate();
+        $now = (float) $this->clock->now()->format('U.u');
+        $sleep = null === $next ? $fallback : max(0.0, (float) $next->format('U.u') - $now);
 
-        if (null === $next) {
-            return $fallback;
+        foreach ($this->generators as $generator) {
+            $renewAt = $generator->renewOwnershipAt();
+
+            // One already behind is left to the tick: waking for it at once, over and over,
+            // would spin for as long as that tick cannot take the schedule lock.
+            if (null !== $renewAt && (float) $renewAt->format('U.u') > $now) {
+                $sleep = min($sleep, (float) $renewAt->format('U.u') - $now);
+            }
         }
 
-        return max(
-            0.0,
-            (float) $next->format('U.u') - (float) $this->clock->now()->format('U.u'),
-        );
+        return $sleep;
     }
 
     /**

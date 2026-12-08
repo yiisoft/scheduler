@@ -272,6 +272,18 @@ out as well. A process being alive is no promise that the run is: a pid is given
 else once the process it belonged to is gone, and a claim waiting on one of those would stand
 forever.
 
+A claim also records what its run was admitted under: the trigger and the task to run of its
+task, or the `revision()` of the schedule where the application gave one. A claim is taken back
+only by a process that has the same. One whose task under that identifier runs something else,
+or on another trigger, or whose schedule was given another revision, leaves the claim exactly
+as it found it and plans the runs after it: the run is not made under a configuration it was
+not admitted under. It stays in the record, with its process, its moment and what it was
+admitted under, and is taken back if a process with that configuration plans the schedule
+again. Nothing else removes it. A deploy that adds, removes or changes some other task does not
+touch it, and neither does a change to the windows of the schedule. With `revision()` set to
+something that changes on every release, a run left claimed by a crash is therefore not made
+again by the release after it.
+
 ## Without a framework
 
 The core is a few objects with explicit dependencies, so an application that has no container,
@@ -401,7 +413,9 @@ foreach (['eu', 'us'] as $region) {
 ```
 
 An identifier is also what a checkpoint records a run under, so a task that is given one keeps
-its place in the schedule through any later change to its trigger or its target.
+its place in the schedule through any later change to its trigger or its target. A run that was
+claimed and never resolved before such a change is the exception, see
+[What became of a run](#what-became-of-a-run).
 
 ## Running on multiple servers
 
@@ -419,8 +433,9 @@ to be shared between the servers:
   nobody covered instead of re-running them.
 
 The bundled configuration wires the checkpoint cache automatically as soon as the application
-has a PSR-16 cache; the lock is opt-in — add `->lock(new MutexLock($mutex))` as shown
-above. With both in place a due run is handed out to one server only, and no single server
+has a PSR-16 cache; the shared lock is opt-in — add `->lock(new MutexLock($mutex))` as shown
+above. The lock a schedule is given without it is a file of the server it runs on, and keeps
+nothing apart between servers. With both in place a due run is handed out to one server only, and no single server
 going down stops the schedule.
 
 That holds while a run finishes inside its reclaim window, a day by default. A run still going
@@ -429,6 +444,113 @@ the process that holds it is alive, so set `reclaimAfter()` longer than the slow
 other end of the same rule: a claim made on another server is only ever taken back by the
 window, because a process of another host cannot be asked about, so a server that dies mid-run
 leaves its run waiting the whole window rather than being picked up at once.
+
+## One process plans a schedule
+
+A schedule with a state is planned by one process at a time. The first process to take it on
+keeps it for as long as it runs; a second process started against the same schedule and the
+same state plans nothing at all and waits, rather than taking every other tick. The schedule is
+found by its name with the differences a retyped name picks up taken out, so `reports`,
+`Reports` and ` reports ` are one schedule rather than three owners of one set of records.
+The checkpoint is kept under that same name, so a process that takes the schedule over reads
+the position and the runs of the one before it whichever of those spellings either was given.
+One `Scheduler` does not take two schedules whose names differ only that way.
+
+A process that stops hands the schedule back, which includes a `schedule:run` that ends when
+its tick is over. One that is killed leaves the record behind, and what the next process does
+about it depends on what it can find out about the process the record names. Only a process of
+the same host can be asked about, and only with ext-posix:
+
+- one that is gone is replaced at once;
+- one that is still there keeps the schedule, however long ago it wrote its record. A planner
+  with nothing due sleeps until the next run, and that is not a reason to replace it;
+- one that cannot be asked about is replaced once a window has run out since it last wrote its
+  record.
+
+```php
+$schedule->replaceOwnerAfter(300); // or a DateInterval
+```
+
+The window defaults to a day, the same as the reclaim window. A process holding a schedule
+writes its record again once half the window is spent, and `schedule:work` wakes up for that
+when nothing is due before then. The window still has to outlast the longest a tick can take,
+because a process working its way through one writes nothing until the tick after it, and
+replacing it would put two processes on one schedule.
+
+Whether a process is still there is asked of its pid, and a pid is given to something else once
+the process it belonged to is gone. A record left by a killed planner whose pid has since gone
+to another process reads as a planner that is still there, and stands until that process ends.
+
+This is a contract between the processes reading one state, and the lock of the schedule is
+what makes it exclusive. The read and the write that settle an owner are made with the lock
+held, so two processes starting at the same moment cannot both find the schedule free. The
+runs of a tick are claimed, and a run that waited for a process slot is started, in the same
+hold of the lock the schedule was found to be this process's in, so it cannot change hands
+between the answer and the step that depends on it.
+
+A schedule with a state and no `lock()` of its own is given a `FileLock` on a file in the
+temporary directory of the system, named after the schedule. That holds between the processes
+of one host that read the same temporary directory, and a scheduler that cannot open the file
+fails rather than run without it. Give the schedule a lock of its own where that is not the
+scope you mean:
+
+```php
+use Yiisoft\Scheduler\Lock\FileLock;
+
+$schedule->lock(new FileLock('/var/run/app/schedule.lock'));
+```
+
+- two applications on one host that keep states of their own and both name a schedule `default`
+  share the file, and each skips a tick the other is in the middle of;
+- processes with temporary directories of their own, such as systemd units with `PrivateTmp=`,
+  do not share it, and need a path both can reach;
+- servers sharing one state need a shared lock, as in
+  [Running on multiple servers](#running-on-multiple-servers).
+
+Asking a `Scheduler` for its `nextRunDate()` is not planning: a schedule it was not planning
+already is free again by the time the date is returned, so an application that only looks
+dates up does not keep a scheduler out.
+
+None of it makes this failover between servers: a process on another host cannot be asked
+about at all, so a schedule held there is waited out rather than recovered, and coordinating
+planners across servers is a decision of its own.
+
+Which process plans the schedule is not which process holds a run. Taking a schedule over says
+nothing about the runs the process before it had started: those stay claimed under the reclaim
+window and are handed back by the checkpoint, not by the change of owner. A replacement does
+not wait for the processes holding them either. A claim is offered again once its process is
+proved gone or its reclaim window has run out, so the first tick the replacement plans picks up
+what the process before it left behind.
+
+That first tick sorts the claims it finds by what can be found out about the process holding
+each. The run of a process that is gone is taken back and made by that tick. The run of a
+process that is still there is left to it, and one whose process cannot be asked about is left
+alone too; both are taken back when the reclaim window runs out, as any claim is. A run
+admitted under another revision is left as it is, see
+[What became of a run](#what-became-of-a-run). When there was anything to sort, the scheduler
+logs how many runs went each way, as a warning when any was admitted under another revision and
+as an info message otherwise.
+
+What became of a run whose process outlived its planner and finished is not recorded by
+anyone: the planner that would have recorded it is gone. Its claim reads as the claim of a
+process that is gone, and the run is made again.
+
+A process takes a schedule on under one revision and is fenced when that changes under it,
+whether its own schedule gained a task or another process took the schedule over with a
+revision of its own. It plans nothing more, and `schedule:work` ends its loop rather than
+carrying on with runs it worked out from a schedule the records no longer belong to.
+
+The revision is worked out from the tasks, each as its identifier, its trigger and the task it
+runs, and from `processOnlyLastMissedRun()`, `reclaimAfter()` and `replaceOwnerAfter()`. So a
+task named with `withId()` that was given another trigger is another revision, although its
+identifier and its checkpoint record stay where they were. What is behind a task cannot be
+seen from there: the body of a closure or the code of a command can change and the revision
+stays the same. An application that can name what it was built from says so instead, and that
+name is then the whole revision:
+
+```php
+$schedule->revision($release); // a release, a commit, the hash of a configuration file
+```
 
 ## Documentation
 

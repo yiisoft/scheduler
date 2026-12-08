@@ -231,6 +231,18 @@ final class RecurringTask
         return new self($this->trigger, $this->task, $id);
     }
 
+    /**
+     * What the task is apart from its identifier: the description the trigger gives of itself
+     * and what the task to run is, as the generated identifier reads them. A task named with
+     * {@see withId()} keeps its identifier when either changes, and this is what still shows it.
+     *
+     * @internal
+     */
+    public function getDescription(): string
+    {
+        return $this->trigger . ':' . self::describeTask($this->task);
+    }
+
     public function getTrigger(): TriggerInterface
     {
         return $this->trigger;

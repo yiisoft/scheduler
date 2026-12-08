@@ -15,18 +15,12 @@ use Yiisoft\Scheduler\TaskStatus;
 
 use function array_key_last;
 use function array_keys;
-use function array_pad;
+use function array_values;
 use function count;
-use function explode;
-use function function_exists;
-use function gethostname;
-use function getmypid;
 use function hash;
 use function is_array;
 use function is_string;
 use function ksort;
-use function posix_get_last_error;
-use function posix_kill;
 use function sprintf;
 
 /**
@@ -45,17 +39,21 @@ use function sprintf;
  * is still going either, since its pid may since have been given to something else. The window
  * is what bounds both, and asking about the process only brings it forward.
  *
+ * A claim also carries the revision its task had when the run was claimed, as {@see
+ * TaskGenerator} gives it. It is written once and kept through everything that is recorded
+ * about the run afterwards. A run claimed under one revision is handed out again only under
+ * that revision: a process whose task has another leaves the claim as it found it, because
+ * what the run was admitted under is not what that process has, and running it under what is
+ * configured now would be another run.
+ *
  * @internal
  *
- * @phpstan-type Claim = array{string, DateTimeImmutable}
+ * @phpstan-type Claim = array{string, DateTimeImmutable, string|null}
  * @phpstan-type Record = array{DateTimeImmutable, TaskStatus, string|null, DateTimeImmutable|null, array<string, Claim>}
  */
 final class Checkpoint
 {
     private const CACHE_KEY_PREFIX = 'yii_schedule_checkpoint_';
-
-    /** The errno of kill(2) for a process that exists but is not ours to signal. */
-    private const EPERM = 1;
 
     /**
      * How long to wait for the schedule lock before giving up on recording what became of a run.
@@ -72,20 +70,26 @@ final class Checkpoint
     private bool $locked = false;
     private int $revision = 0;
 
-    /** Worked out once: the host is the same for the whole life of the process. */
-    private static ?string $host = null;
-    private static ?string $owner = null;
-    /** The pid the owner in hand was made for, so a fork is told apart from its parent. */
-    private static int|false|null $ownerPid = null;
-
     /** @var list<string> Ids of the tasks whose records are read back. */
     private array $taskIds = [];
+
+    /** @var array<string, string> Task id to the revision its runs are claimed under. */
+    private array $taskRevisions = [];
+
+    /**
+     * The name the keys are built from, as {@see ScheduleOwnership::canonical()} reads it: the
+     * same one the owner of the schedule is kept under, so the process that takes a schedule
+     * over reads the records of the one before it however either of them spelled the name.
+     */
+    private readonly string $canonicalName;
 
     public function __construct(
         private readonly string $scheduleName,
         private readonly ?CacheInterface $cache = null,
         private readonly ?LockInterface $lock = null,
-    ) {}
+    ) {
+        $this->canonicalName = ScheduleOwnership::canonical($scheduleName);
+    }
 
     /**
      * Acquires the schedule lock, if any. Returns false when another process holds it. The state
@@ -93,14 +97,18 @@ final class Checkpoint
      *
      * @param list<string> $taskIds Ids of the tasks of the schedule as it stands now, so a task
      *                              added after the scheduler was built has its record read back.
+     * @param array<string, string> $taskRevisions Task id to the revision of the task. Its runs
+     * are claimed under it, and a claim made under another is not handed out. A task without
+     * one is claimed under none, and no claim of it is told from another.
      */
-    public function acquire(array $taskIds): bool
+    public function acquire(array $taskIds, array $taskRevisions = []): bool
     {
         if (null !== $this->lock && !$this->lock->acquire(0)) {
             return false;
         }
 
         $this->taskIds = $taskIds;
+        $this->taskRevisions = $taskRevisions;
 
         $this->locked = null !== $this->lock;
 
@@ -141,7 +149,7 @@ final class Checkpoint
     /**
      * @phpstan-return Record|null
      *
-     * @return array{DateTimeImmutable, TaskStatus, string|null, DateTimeImmutable|null, array<string, array{string, DateTimeImmutable}>}|null
+     * @return array{DateTimeImmutable, TaskStatus, string|null, DateTimeImmutable|null, array<string, array{string, DateTimeImmutable, string|null}>}|null
      */
     public function record(string $taskId): ?array
     {
@@ -160,18 +168,23 @@ final class Checkpoint
         ?DateTimeImmutable $at = null,
     ): void {
         $claimed = TaskStatus::Claimed === $status;
-        $owner = $claimed ? $owner ?? self::owner() : null;
+        $owner = $claimed ? $owner ?? ProcessOwner::current() : null;
         $at = $claimed ? $at ?? $time : null;
         $runKey = self::runKey($time);
 
         $previous = $this->records[$taskId] ?? null;
         $claims = $previous[4] ?? [];
 
-        if ($claimed && null !== $owner) {
-            $claims[$runKey] = [$owner, $at];
+        // The revision a run was first claimed under stays with it: starting the run, handing
+        // it to a child, giving it back and claiming it again all come through here, and none
+        // of them is a reason to say it was admitted under anything else.
+        $admittedUnder = isset($claims[$runKey]) ? $claims[$runKey][2] : $this->taskRevisions[$taskId] ?? null;
+
+        if ($claimed) {
+            $claims[$runKey] = [$owner, $at, $admittedUnder];
             ksort($claims);
         } elseif (TaskStatus::Released === $status) {
-            $claims[$runKey] = ['', $time];
+            $claims[$runKey] = ['', $time, $admittedUnder];
             ksort($claims);
         } else {
             unset($claims[$runKey]);
@@ -219,14 +232,27 @@ final class Checkpoint
             'at' => $at?->format('U.u'),
         ];
 
+        // Beside the owner and the moment, for the one claim a record without a list of them
+        // stands for. Left out where there is none, so a record is what it was before a claim
+        // carried a revision.
+        $revision = $claims[self::runKey($time)][2] ?? null;
+
+        if (null !== $revision) {
+            $state['revision'] = $revision;
+        }
+
         if ($this->needsPersistedClaims($this->records[$taskId])) {
             $persistedClaims = [];
 
-            foreach ($claims as $claimKey => [$claimOwner, $claimAt]) {
+            foreach ($claims as $claimKey => [$claimOwner, $claimAt, $claimRevision]) {
                 $persistedClaims[$claimKey] = [
                     'owner' => '' === $claimOwner ? null : $claimOwner,
                     'at' => '' === $claimOwner ? null : $claimAt->format('U.u'),
                 ];
+
+                if (null !== $claimRevision) {
+                    $persistedClaims[$claimKey]['revision'] = $claimRevision;
+                }
             }
 
             $state['claims'] = $persistedClaims;
@@ -343,7 +369,11 @@ final class Checkpoint
 
         $pending = [];
 
-        foreach ($claims as $runKey => [$owner, $at]) {
+        foreach ($claims as $runKey => [$owner, $at, $admittedUnder]) {
+            if (!$this->isAdmittedUnderThisRevision($taskId, $admittedUnder)) {
+                continue;
+            }
+
             if ('' === $owner || self::isClaimReclaimable($owner, $at, $now, $reclaimAfter)) {
                 $runTime = DateTimeImmutable::createFromFormat('U.u', $runKey);
 
@@ -366,7 +396,7 @@ final class Checkpoint
         foreach ($this->claimedTasks as $taskId => $_) {
             $record = $this->records[$taskId] ?? null;
 
-            if (null !== $record && self::hasReclaimableInRecord($record, $now, $reclaimAfter)) {
+            if (null !== $record && $this->hasReclaimableInRecord($taskId, $record, $now, $reclaimAfter)) {
                 return true;
             }
         }
@@ -389,7 +419,7 @@ final class Checkpoint
                 continue;
             }
 
-            foreach (self::claimDeadlines($record, $now, $reclaimAfter) as $deadline) {
+            foreach ($this->claimDeadlines($taskId, $record, $now, $reclaimAfter) as $deadline) {
                 if (null === $earliest || $deadline < $earliest) {
                     $earliest = $deadline;
                 }
@@ -397,6 +427,45 @@ final class Checkpoint
         }
 
         return $earliest;
+    }
+
+    /**
+     * The claims nobody has resolved, counted by what a process taking the schedule over does
+     * about each. None of it waits for a process to end:
+     *
+     * - `reclaimable`: the process holding the run is gone, or its reclaim window has run out.
+     *   The run is handed out again by the tick that asks.
+     * - `live`: the process is known to be there. The run is left to it, and to the window.
+     * - `unknown`: the process cannot be asked about. The run is left to the window.
+     * - `otherRevision`: the run was admitted under another revision and is left as it is.
+     *
+     * A run that was given back is due, not unresolved, and is not counted.
+     *
+     * @return array{reclaimable: int, live: int, unknown: int, otherRevision: int}
+     */
+    public function unresolvedClaims(DateTimeImmutable $now, DateInterval $reclaimAfter): array
+    {
+        $found = ['reclaimable' => 0, 'live' => 0, 'unknown' => 0, 'otherRevision' => 0];
+
+        foreach ($this->claimedTasks as $taskId => $_) {
+            foreach ($this->records[$taskId][4] ?? [] as [$owner, $at, $admittedUnder]) {
+                if ('' === $owner) {
+                    continue;
+                }
+
+                if (!$this->isAdmittedUnderThisRevision($taskId, $admittedUnder)) {
+                    ++$found['otherRevision'];
+                } elseif (self::isClaimReclaimable($owner, $at, $now, $reclaimAfter)) {
+                    ++$found['reclaimable'];
+                } elseif (ProcessOwner::isLive($owner)) {
+                    ++$found['live'];
+                } else {
+                    ++$found['unknown'];
+                }
+            }
+        }
+
+        return $found;
     }
 
     /**
@@ -438,13 +507,16 @@ final class Checkpoint
      * resolved inside that, so the lock is taken here only when this process is not already
      * holding it: a lock is not reentrant and taking it twice would wait on this process.
      *
+     * Open to the generator as well, for a step that has to ask who is planning the schedule
+     * and act on the answer with nobody taking the schedule over in between.
+     *
      * @template T
      *
      * @param callable(): T $operation
      *
      * @return T
      */
-    private function exclusively(callable $operation): mixed
+    public function exclusively(callable $operation): mixed
     {
         if ($this->locked || null === $this->lock) {
             return $operation();
@@ -486,14 +558,14 @@ final class Checkpoint
         $runKey = self::runKey($time);
 
         if (isset($claims[$runKey])) {
-            if (self::owner() !== $claims[$runKey][0]) {
+            if (ProcessOwner::current() !== $claims[$runKey][0]) {
                 return false;
             }
-        } elseif (TaskStatus::Claimed !== $status || self::owner() !== $owner || $time > $recordTime) {
+        } elseif (TaskStatus::Claimed !== $status || ProcessOwner::current() !== $owner || $time > $recordTime) {
             return false;
         }
 
-        $this->write($taskId, $time, TaskStatus::Claimed, self::owner(), $at);
+        $this->write($taskId, $time, TaskStatus::Claimed, ProcessOwner::current(), $at);
 
         return true;
     }
@@ -510,15 +582,15 @@ final class Checkpoint
 
         [$recordTime, $status, $owner, $at, $claims] = $record;
         $runKey = self::runKey($time);
-        $childOwner = self::host() . '/' . $pid;
+        $childOwner = ProcessOwner::host() . '/' . $pid;
 
         if (isset($claims[$runKey])) {
-            if (self::owner() !== $claims[$runKey][0]) {
+            if (ProcessOwner::current() !== $claims[$runKey][0]) {
                 return;
             }
 
             $at = $claims[$runKey][1];
-        } elseif (TaskStatus::Claimed !== $status || self::owner() !== $owner || $time != $recordTime) {
+        } elseif (TaskStatus::Claimed !== $status || ProcessOwner::current() !== $owner || $time != $recordTime) {
             return;
         }
 
@@ -569,7 +641,7 @@ final class Checkpoint
         $runKey = self::runKey($time);
 
         if (isset($claims[$runKey])) {
-            if (self::owner() !== $claims[$runKey][0]) {
+            if (ProcessOwner::current() !== $claims[$runKey][0]) {
                 return;
             }
 
@@ -578,7 +650,7 @@ final class Checkpoint
             return;
         }
 
-        if (TaskStatus::Claimed !== $recordStatus || self::owner() !== $owner || $time > $recordTime) {
+        if (TaskStatus::Claimed !== $recordStatus || ProcessOwner::current() !== $owner || $time > $recordTime) {
             return;
         }
 
@@ -591,11 +663,11 @@ final class Checkpoint
             return false;
         }
 
-        if (self::owner() === $owner) {
+        if (ProcessOwner::current() === $owner) {
             return true;
         }
 
-        return null !== $childPid && (self::host() . '/' . $childPid) === $owner;
+        return null !== $childPid && (ProcessOwner::host() . '/' . $childPid) === $owner;
     }
 
     /** Replaces the record of one task with what the shared state holds for it now. */
@@ -607,6 +679,11 @@ final class Checkpoint
 
         /** @var mixed $stored */
         $stored = $this->cache->get($this->taskKey($taskId));
+
+        if (null === $stored && $this->isSpelledOtherwise()) {
+            /** @var mixed $stored */
+            $stored = $this->cache->get($this->taskKeyAsSpelled($taskId));
+        }
 
         $before = $this->records[$taskId] ?? null;
 
@@ -654,7 +731,7 @@ final class Checkpoint
             return false;
         }
 
-        return (null !== $owner && self::isGone($owner))
+        return (null !== $owner && ProcessOwner::isGone($owner))
             || (null !== $at && $at->add($reclaimAfter) <= $now);
     }
 
@@ -664,14 +741,15 @@ final class Checkpoint
         DateTimeImmutable $now,
         DateInterval $reclaimAfter,
     ): bool {
-        return ('' !== $owner && self::isGone($owner))
+        return ('' !== $owner && ProcessOwner::isGone($owner))
             || $at->add($reclaimAfter) <= $now;
     }
 
     /**
      * @phpstan-param Record $record
      */
-    private static function hasReclaimableInRecord(
+    private function hasReclaimableInRecord(
+        string $taskId,
         array $record,
         DateTimeImmutable $now,
         DateInterval $reclaimAfter,
@@ -682,8 +760,11 @@ final class Checkpoint
             return self::isReclaimable($record, $now, $reclaimAfter);
         }
 
-        foreach ($claims as [$owner, $at]) {
-            if ('' !== $owner && self::isClaimReclaimable($owner, $at, $now, $reclaimAfter)) {
+        foreach ($claims as [$owner, $at, $admittedUnder]) {
+            if ('' !== $owner
+                && $this->isAdmittedUnderThisRevision($taskId, $admittedUnder)
+                && self::isClaimReclaimable($owner, $at, $now, $reclaimAfter)
+            ) {
                 return true;
             }
         }
@@ -696,7 +777,8 @@ final class Checkpoint
      *
      * @return list<DateTimeImmutable>
      */
-    private static function claimDeadlines(
+    private function claimDeadlines(
+        string $taskId,
         array $record,
         DateTimeImmutable $now,
         DateInterval $reclaimAfter,
@@ -708,7 +790,7 @@ final class Checkpoint
                 return [];
             }
 
-            if (null !== $owner && self::isGone($owner)) {
+            if (null !== $owner && ProcessOwner::isGone($owner)) {
                 return [$now];
             }
 
@@ -717,15 +799,29 @@ final class Checkpoint
 
         $deadlines = [];
 
-        foreach ($claims as [$claimOwner, $claimAt]) {
-            if ('' === $claimOwner) {
+        foreach ($claims as [$claimOwner, $claimAt, $admittedUnder]) {
+            // A claim this process will not take back is nothing to wake up for.
+            if ('' === $claimOwner || !$this->isAdmittedUnderThisRevision($taskId, $admittedUnder)) {
                 continue;
             }
 
-            $deadlines[] = self::isGone($claimOwner) ? $now : $claimAt->add($reclaimAfter);
+            $deadlines[] = ProcessOwner::isGone($claimOwner) ? $now : $claimAt->add($reclaimAfter);
         }
 
         return $deadlines;
+    }
+
+    /**
+     * Whether a run was claimed under the revision its task has in this process. A claim
+     * written before claims carried a revision has none, and is read as made under whichever
+     * revision finds it: there is nothing to say otherwise, and leaving it would leave every
+     * run that was in flight through an upgrade never handed out again.
+     */
+    private function isAdmittedUnderThisRevision(string $taskId, ?string $admittedUnder): bool
+    {
+        $revision = $this->taskRevisions[$taskId] ?? null;
+
+        return null === $admittedUnder || null === $revision || $admittedUnder === $revision;
     }
 
     private function trackClaimedTask(string $taskId): void
@@ -799,75 +895,6 @@ final class Checkpoint
         return $time->format('U.u');
     }
 
-    /** The process a claim is made by, as "host/pid". */
-    private static function owner(): string
-    {
-        $pid = getmypid();
-
-        // The pid is read every time and the owner kept only while it stands. A fork copies
-        // the memory of its parent, this string with it, so a worker forked from a process
-        // that has claimed anything would otherwise claim as its parent: its claim would name
-        // a pid that is still alive once the worker is gone, and the run would wait out the
-        // reclaim window instead of being picked up as soon as the worker is collected.
-        if (null !== self::$owner && $pid === self::$ownerPid) {
-            return self::$owner;
-        }
-
-        self::$ownerPid = $pid;
-
-        // A pid that cannot be read is given a token of its own rather than a zero: two such
-        // processes on one host would otherwise share an owner, and each would read the other's
-        // claim as its own and record an outcome for a run it never made. The token is kept for
-        // as long as the pid stays unreadable, because an owner has to be the same string every
-        // time; a fork of such a process is the one case this cannot tell apart, and its claim
-        // is left to the window.
-        return self::$owner = self::host() . '/' . (false === $pid ? 'unknown-' . bin2hex(random_bytes(8)) : $pid);
-    }
-
-    /**
-     * Only a process of this host can be asked about, and only with ext-posix. Anything else
-     * reads as still there, and is left to the reclaim window: a run handed out twice before
-     * the window is out is worse than one picked up late.
-     */
-    private static function host(): string
-    {
-        if (null !== self::$host) {
-            return self::$host;
-        }
-
-        $host = gethostname() ?: 'unknown';
-
-        // The pid namespace as well as the name, because a pid only means anything inside the
-        // one it was taken in. Containers sharing the host's network namespace — `docker run
-        // --network host`, a pod with `hostNetwork: true` — report the same name while keeping
-        // their own pids, so a claim of one would be checked against a pid of the other and a
-        // live run reclaimed at once, which is exactly what the window exists to prevent.
-        $namespace = is_file('/proc/self/ns/pid') ? fileinode('/proc/self/ns/pid') : false;
-
-        return self::$host = false === $namespace ? $host : $host . ':' . $namespace;
-    }
-
-    private static function isGone(string $owner): bool
-    {
-        [$host, $pid] = array_pad(explode('/', $owner, 2), 2, '');
-
-        // A payload holding anything but an exact pid reads as a process still there.
-        if ($host !== self::host() || !function_exists('posix_kill') || (string) (int) $pid !== $pid) {
-            return false;
-        }
-
-        if ((int) $pid <= 0) {
-            return false;
-        }
-
-        if (posix_kill((int) $pid, 0)) {
-            return false;
-        }
-
-        // The signal is refused for a process of another user, which is still a process.
-        return self::EPERM !== posix_get_last_error();
-    }
-
     private function load(): void
     {
         if (null === $this->cache) {
@@ -875,16 +902,35 @@ final class Checkpoint
         }
 
         $taskKeys = [];
+        /** @var array<string, string> $keysAsSpelled Key under the canonical name to the one under the name as spelled. */
+        $keysAsSpelled = [];
 
         foreach ($this->taskIds as $taskId) {
             $taskKeys[$this->taskKey($taskId)] = $taskId;
         }
 
+        // A checkpoint written before the keys were built from the canonical name sits under
+        // the name as it was spelled. Read only where nothing has been written under the
+        // canonical name yet, and never written: what is recorded from here on goes where every
+        // spelling reads it.
+        if ($this->isSpelledOtherwise()) {
+            $keysAsSpelled[$this->cacheKey()] = $this->cacheKeyAsSpelled();
+
+            foreach ($taskKeys as $key => $taskId) {
+                $keysAsSpelled[$key] = $this->taskKeyAsSpelled($taskId);
+            }
+        }
+
         $values = [];
+        $keys = [$this->cacheKey(), ...array_keys($taskKeys), ...array_values($keysAsSpelled)];
 
         /** @var mixed $value */
-        foreach ($this->cache->getMultiple([$this->cacheKey(), ...array_keys($taskKeys)]) as $key => $value) {
+        foreach ($this->cache->getMultiple($keys) as $key => $value) {
             $values[$key] = $value;
+        }
+
+        foreach ($keysAsSpelled as $key => $keyAsSpelled) {
+            $values[$key] ??= $values[$keyAsSpelled] ?? null;
         }
 
         $time = $this->readPosition($values[$this->cacheKey()] ?? null);
@@ -935,7 +981,7 @@ final class Checkpoint
     /**
      * @phpstan-return Record
      *
-     * @return array{DateTimeImmutable, TaskStatus, string|null, DateTimeImmutable|null, array<string, array{string, DateTimeImmutable}>}
+     * @return array{DateTimeImmutable, TaskStatus, string|null, DateTimeImmutable|null, array<string, array{string, DateTimeImmutable, string|null}>}
      */
     private function readRecord(mixed $stored, string $taskId): array
     {
@@ -944,6 +990,7 @@ final class Checkpoint
         $status = TaskStatus::Done;
         $owner = null;
         $at = null;
+        $revision = null;
         $claims = [];
 
         if (is_array($stored)) {
@@ -975,6 +1022,13 @@ final class Checkpoint
                 }
             }
 
+            /** @var mixed $revision */
+            $revision = $stored['revision'] ?? null;
+
+            if (null !== $revision && !is_string($revision)) {
+                throw new RuntimeException($this->unexpectedTaskPayload($taskId));
+            }
+
             /** @var mixed $storedClaims */
             $storedClaims = $stored['claims'] ?? null;
 
@@ -1002,6 +1056,13 @@ final class Checkpoint
                         throw new RuntimeException($this->unexpectedTaskPayload($taskId));
                     }
 
+                    /** @var mixed $claimRevision */
+                    $claimRevision = $claimEntry['revision'] ?? null;
+
+                    if (null !== $claimRevision && !is_string($claimRevision)) {
+                        throw new RuntimeException($this->unexpectedTaskPayload($taskId));
+                    }
+
                     /** @var mixed $claimAtRaw */
                     $claimAtRaw = $claimEntry['at'] ?? null;
                     $claimAt = $claimTime;
@@ -1018,7 +1079,7 @@ final class Checkpoint
                         $claimAt = $parsedAt;
                     }
 
-                    $claims[$claimKey] = [$claimOwner ?? '', $claimAt];
+                    $claims[$claimKey] = [$claimOwner ?? '', $claimAt, $claimRevision];
                 }
 
                 ksort($claims);
@@ -1037,9 +1098,9 @@ final class Checkpoint
 
         if ([] === $claims) {
             if (TaskStatus::Claimed === $status && null !== $owner) {
-                $claims[self::runKey($time)] = [$owner, $at ?? $time];
+                $claims[self::runKey($time)] = [$owner, $at ?? $time, $revision];
             } elseif (TaskStatus::Released === $status) {
-                $claims[self::runKey($time)] = ['', $time];
+                $claims[self::runKey($time)] = ['', $time, $revision];
             }
         }
 
@@ -1057,7 +1118,25 @@ final class Checkpoint
 
     private function cacheKey(): string
     {
+        return self::CACHE_KEY_PREFIX . $this->canonicalName;
+    }
+
+    /** Whether the name of the schedule is spelled any other way than its canonical name. */
+    private function isSpelledOtherwise(): bool
+    {
+        return $this->scheduleName !== $this->canonicalName;
+    }
+
+    /** Where the position was kept before the keys were built from the canonical name. */
+    private function cacheKeyAsSpelled(): string
+    {
         return self::CACHE_KEY_PREFIX . $this->scheduleName;
+    }
+
+    /** Where the record of a task was kept before the keys were built from the canonical name. */
+    private function taskKeyAsSpelled(string $taskId): string
+    {
+        return self::CACHE_KEY_PREFIX . hash('xxh3', $this->scheduleName) . '_' . hash('xxh3', $taskId);
     }
 
     /**
@@ -1071,6 +1150,6 @@ final class Checkpoint
      */
     private function taskKey(string $taskId): string
     {
-        return self::CACHE_KEY_PREFIX . hash('xxh3', $this->scheduleName) . '_' . hash('xxh3', $taskId);
+        return self::CACHE_KEY_PREFIX . hash('xxh3', $this->canonicalName) . '_' . hash('xxh3', $taskId);
     }
 }

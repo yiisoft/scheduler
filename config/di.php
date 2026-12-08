@@ -63,6 +63,8 @@ return [
 
         // "schedule:run" exits between runs and can only tell what already ran from a persisted
         // checkpoint, so the schedule is made stateful as soon as the application has a cache.
+        // No lock is set here: a stateful schedule without one is given a file lock that holds
+        // between the processes of this host.
         if ($container->has(CacheInterface::class)) {
             /** @var CacheInterface $cache */
             $cache = $container->get(CacheInterface::class);

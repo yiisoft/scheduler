@@ -710,7 +710,10 @@ final class SchedulerTest extends TestCase
 
         $scheduler->tick();
         $clock->advance('+1 minute');
-        $cache->failWrites();
+
+        // The tick writes down which process is planning the schedule before it plans anything;
+        // that write is let through so that the one this test is about is the one refused.
+        $cache->failWritesAfter(1);
 
         // A run is claimed before it is handed out, so a checkpoint that cannot be written stops
         // the task from running at all rather than letting it run unrecorded and be repeated.
@@ -1462,8 +1465,11 @@ final class SchedulerTest extends TestCase
         $cache = new FileCache($dir);
         $clock = new TestClock();
 
+        // Each process is given a body of its own here, where a deployed application has one
+        // body in every process. The revision says what the test cannot: that they are one.
         $schedule = static fn(callable $run): Schedule => (new Schedule('workers'))
             ->stateful($cache)
+            ->revision('one-release')
             ->reclaimAfter(3600)
             ->task(RecurringTask::cron('* * * * *', $run)->withId('work'));
 
@@ -1724,6 +1730,7 @@ final class SchedulerTest extends TestCase
 
         $holder = (new Schedule('fleet'))
             ->stateful($cache)
+            ->revision('one-release')
             ->reclaimAfter(10)
             ->task(
                 RecurringTask::cron('* * * * *', static function () use ($dir): void {
@@ -1737,10 +1744,11 @@ final class SchedulerTest extends TestCase
                 })->withId('slow'),
             );
 
-        // The same task to the schedule, by the identifier both are keyed under, and a body
-        // that only says it ran.
+        // The same task to the schedule, by the identifier both are keyed under and the
+        // revision both were built from, and a body that only says it ran.
         $taker = (new Schedule('fleet'))
             ->stateful($cache)
+            ->revision('one-release')
             ->reclaimAfter(10)
             ->task(
                 RecurringTask::cron('* * * * *', static function () use ($dir): void {
