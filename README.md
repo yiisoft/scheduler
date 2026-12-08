@@ -491,7 +491,8 @@ object is described by its class and not by what it was constructed with, so `ne
 SendReport('eu')` and `new SendReport('us')` are one task too.
 
 A command is described by its class and by what it says it runs, so two command classes that
-read alike are still two tasks. `CallableCommand::of()` reads as
+read alike are still two tasks, and a console command whose name happens to read like a command
+is not that command either. `CallableCommand::of()` reads as
 `service(ReportSender::sendDaily)` and `CallableCommand::call()` as `callable(...)` around the
 file and line of a closure or the class and method of anything else, so a service asked of the
 container and a held object of the same class and method are two tasks. A held callable is

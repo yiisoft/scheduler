@@ -286,6 +286,17 @@ final class RecurringTask
      */
     private static function generateId(string $kind, string $triggerDescription, mixed $task): string
     {
+        // A command is hashed from a string no other task value can give: those begin with the
+        // kind of the trigger, and a console command may be named anything, the class and
+        // description of a command included. The description of the trigger is quoted, so
+        // where it ends and the class begins is not left to what the two happen to hold.
+        if ($task instanceof CommandInterface) {
+            return hash(
+                'xxh3',
+                sprintf('command:%s:%s:%s', $kind, var_export($triggerDescription, true), self::describeTask($task)),
+            );
+        }
+
         return hash('xxh3', $kind . ':' . $triggerDescription . ':' . self::describeTask($task));
     }
 

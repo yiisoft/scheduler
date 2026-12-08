@@ -12,6 +12,7 @@ use PHPUnit\Framework\TestCase;
 use stdClass;
 use Yiisoft\Queue\Message\GenericMessage;
 use Yiisoft\Scheduler\Exception\LogicException;
+use Yiisoft\Scheduler\Executor\ProcessCommand;
 use Yiisoft\Scheduler\RecurringTask;
 use Yiisoft\Scheduler\Schedule;
 use Yiisoft\Scheduler\Trigger\CronExpressionTrigger;
@@ -115,6 +116,28 @@ final class RecurringTaskTest extends TestCase
             '3b428e56bb5a116e',
             RecurringTask::trigger(new PeriodicTrigger(60), 'app:task'),
         ];
+        yield 'a console command named like a command class and its description' => [
+            '5c028b2cc96b9e27',
+            RecurringTask::cron('@daily', ProcessCommand::class . ":process('/usr/bin/report')"),
+        ];
+        yield 'an object' => ['f6a00817524253fc', RecurringTask::cron('@daily', new stdClass())];
+    }
+
+    public function testAConsoleCommandNamedLikeACommandIsNotThatCommand(): void
+    {
+        // A console command may be named anything, the class and description of a command
+        // included, and is still not the task that command is.
+        $command = new ProcessCommand('/usr/bin/report');
+        $name = ProcessCommand::class . ':' . $command;
+
+        $this->assertNotSame(
+            RecurringTask::cron('@daily', $name)->getId(),
+            RecurringTask::cron('@daily', $command)->getId(),
+        );
+        $this->assertNotSame(
+            RecurringTask::every(60, $name)->getId(),
+            RecurringTask::every(60, $command)->getId(),
+        );
     }
 
     public function testAFloatInAPayloadIsWrittenTheSameWayAtAnyPrecisionSetting(): void
