@@ -128,6 +128,12 @@ interface LedgerCommandInterface
      * attempt that released the worker of the attempt before it launches its own under the
      * same authority, and a release of the first that arrives twice would otherwise give up
      * the second and explain it with what was seen of the first.
+     *
+     * Named as the ledger handed it out, which is with the attempt that launched it: the
+     * ledger writes that attempt beside the process as the launch is recorded and keeps it
+     * there when the execution is given to another attempt. It is what tells two launches apart
+     * when a host has handed the pid of the first to the second and nothing else about them
+     * differs, so a description without it is refused.
      */
     public function releaseProcess(
         ExecutionIdentity $identity,

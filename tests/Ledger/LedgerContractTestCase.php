@@ -504,6 +504,44 @@ abstract class LedgerContractTestCase extends TestCase
         $this->assertNull($after->processObservation->exitCode);
     }
 
+    public function testAReleaseThatArrivesTwiceLeavesAProcessOfTheSamePidAlone(): void
+    {
+        $ledger = $this->ledger();
+        $identity = $this->identity();
+        // All a platform without a boot id or a start time says of a process, and a host
+        // hands a pid out again: the two launches below are described alike.
+        $process = new LaunchDescription('host', 4242);
+
+        $record = $ledger->admit($identity, 'rev-1', $this->at(), $this->at('+1 hour'));
+        $ledger->claim($identity, $record->authority, $this->at());
+        $first = $ledger->recordLaunch($identity, $record->authority, LaunchFact::Started, $process, $this->at())->record?->process;
+
+        $this->assertNotNull($first);
+        $this->assertSame(1, $first->attempt, 'the ledger says which attempt launched it');
+
+        $second = $ledger->reauthorize($identity, $record->authority, $this->at('+1 minute'))->record;
+
+        $this->assertNotNull($second);
+        $this->assertSame(1, $second->process?->attempt, 'and it stays with the process the new attempt found');
+
+        $ledger->releaseProcess($identity, $second->authority, $first, new ProcessObservation(null, 9), $this->at('+2 minutes'));
+        $ledger->claim($identity, $second->authority, $this->at('+3 minutes'));
+        $launched = $ledger->recordLaunch($identity, $second->authority, LaunchFact::Started, $process, $this->at('+3 minutes'))->record?->process;
+
+        $this->assertSame(2, $launched?->attempt);
+
+        $again = $ledger->releaseProcess($identity, $second->authority, $first, new ProcessObservation(0), $this->at('+4 minutes'));
+        $unnamed = $ledger->releaseProcess($identity, $second->authority, $process, new ProcessObservation(0), $this->at('+4 minutes'));
+
+        $after = $ledger->find($identity);
+
+        $this->assertSame(TransitionStatus::PhaseNotAllowed, $again->status);
+        $this->assertSame(TransitionStatus::PhaseNotAllowed, $unnamed->status, 'a release that names no launch gives up none');
+        $this->assertNotNull($after);
+        $this->assertTrue($after->holdsProcess(), 'the process launched since is still held');
+        $this->assertSame(9, $after->processObservation?->signal);
+    }
+
     public function testWhatWasSeenOfAReleasedProcessIsKept(): void
     {
         $ledger = $this->ledger();
@@ -541,7 +579,7 @@ abstract class LedgerContractTestCase extends TestCase
         $ledger->recordLaunch($identity, $second, LaunchFact::Started, $this->process(5151), $this->at('+3 minutes'));
 
         // Nobody waited on this one, so there is nothing to say about how it ended.
-        $released = $ledger->releaseProcess($identity, $second, $this->process(5151), null, $this->at('+4 minutes'));
+        $released = $ledger->releaseProcess($identity, $second, $this->process(5151, 2), null, $this->at('+4 minutes'));
 
         $this->assertTrue($released->isAccepted());
         $this->assertNull(
@@ -665,8 +703,11 @@ abstract class LedgerContractTestCase extends TestCase
         return '' === $modify ? $date : $date->modify($modify);
     }
 
-    protected function process(int $pid = 4242): LaunchDescription
+    /**
+     * @param positive-int $attempt The attempt that launched it, which a release has to name.
+     */
+    protected function process(int $pid = 4242, int $attempt = 1): LaunchDescription
     {
-        return new LaunchDescription('host', $pid, 'boot', '12345');
+        return new LaunchDescription('host', $pid, 'boot', '12345', $attempt);
     }
 }
