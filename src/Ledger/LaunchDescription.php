@@ -33,6 +33,16 @@ final class LaunchDescription
         public readonly ?string $bootId = null,
         /** The process start time as the platform reports it, which tells a reused pid apart. */
         public readonly ?string $startedAt = null,
+        /**
+         * Which attempt at the execution launched the process. Written by the ledger as the
+         * launch is recorded, whatever the caller gave, and kept with the process when the
+         * execution is given to another attempt. An attempt launches once, so this names one
+         * launch where every other fact here may be shared by two: a host hands a pid out
+         * again, and the boot and the start time are there only where the platform offers them.
+         *
+         * @var positive-int|null
+         */
+        public readonly ?int $attempt = null,
     ) {
         if ($pid <= 0) {
             throw new LogicException('The pid of a launch must be greater than zero.');
@@ -67,14 +77,28 @@ final class LaunchDescription
     }
 
     /**
-     * Whether this is the other description, fact for fact.
+     * The same description, as of a process launched by the given attempt.
+     *
+     * @param positive-int $attempt
+     */
+    public function launchedBy(int $attempt): self
+    {
+        return new self($this->host, $this->pid, $this->bootId, $this->startedAt, $attempt);
+    }
+
+    /**
+     * Whether this is the other description, fact for fact, the launching attempt included.
      *
      * What a release is held to: the caller names the process it is giving up as the record
-     * described it, and a record that has since come to hold another one is left alone.
+     * described it, and a record that has since come to hold another one is left alone. The
+     * attempt is what tells the two apart when a later launch on the same host was handed the
+     * pid of the earlier one, so a description without one names no launch and matches none.
      */
     public function equals(self $other): bool
     {
-        return $this->host === $other->host
+        return null !== $this->attempt
+            && $this->attempt === $other->attempt
+            && $this->host === $other->host
             && $this->pid === $other->pid
             && $this->bootId === $other->bootId
             && $this->startedAt === $other->startedAt;

@@ -129,6 +129,7 @@ final class DbLedger implements LedgerCommandInterface, LedgerQueryInterface
                 'process_pid' => null,
                 'process_boot_id' => null,
                 'process_started_at' => null,
+                'process_attempt' => null,
                 'unresolved' => true,
                 'outcome' => null,
                 'observation' => false,
@@ -220,6 +221,7 @@ final class DbLedger implements LedgerCommandInterface, LedgerQueryInterface
                 'process_pid' => $process?->pid,
                 'process_boot_id' => $process?->bootId,
                 'process_started_at' => $process?->startedAt,
+                'process_attempt' => null === $process ? null : $record->attempt,
             ],
         );
 
@@ -275,6 +277,7 @@ final class DbLedger implements LedgerCommandInterface, LedgerQueryInterface
                 'process_pid' => null,
                 'process_boot_id' => null,
                 'process_started_at' => null,
+                'process_attempt' => null,
                 // Giving up the process ends the backlog only once the outcome is in.
                 'unresolved' => !$record->isTerminal(),
                 'observation' => null !== $observation,
@@ -362,6 +365,9 @@ final class DbLedger implements LedgerCommandInterface, LedgerQueryInterface
                 'process_pid' => ColumnBuilder::integer(),
                 'process_boot_id' => ColumnBuilder::string(255),
                 'process_started_at' => ColumnBuilder::string(255),
+                // The attempt that launched the process held, which stays with it when the
+                // execution is given to another one, and is what a release names.
+                'process_attempt' => ColumnBuilder::integer(),
                 // What `unresolved()` asks for, kept beside the two columns it is read from. A
                 // backlog is the few rows still open in a table that only grows, and a database
                 // can seek to them by a column it has indexed, but not by `phase` being anything
@@ -440,8 +446,12 @@ final class DbLedger implements LedgerCommandInterface, LedgerQueryInterface
         $this->loadSchema();
         $this->refuseOpenTransaction();
 
-        /** @var TransitionResult */
-        return $this->db->transaction(function () use ($identity, $authority, $refuseTerminal, $allows, $columns) {
+        // Begun and ended by hand rather than through transaction(), which commits whatever
+        // returns. A refusal returns: the count below was only written to hold the row, and a
+        // transition that was refused has to leave the row as it found it, so it is rolled back.
+        $transaction = $this->db->beginTransaction();
+
+        try {
             $key = ['identity_key' => $identity->key()];
 
             $taken = $this->db->createCommand()->update(
@@ -451,6 +461,8 @@ final class DbLedger implements LedgerCommandInterface, LedgerQueryInterface
             )->execute();
 
             if (1 !== $taken) {
+                $transaction->rollBack();
+
                 return TransitionResult::missing();
             }
 
@@ -468,16 +480,17 @@ final class DbLedger implements LedgerCommandInterface, LedgerQueryInterface
 
             // Authority before terminal, as an actor holding a stale one has no standing to be
             // told anything about the record beyond that it is not its to change.
-            if (!$record->authority->equals($authority)) {
-                return TransitionResult::staleAuthority($record);
-            }
+            $refusal = match (true) {
+                !$record->authority->equals($authority) => TransitionResult::staleAuthority($record),
+                $refuseTerminal && $record->isTerminal() => TransitionResult::alreadyTerminal($record),
+                null !== $allows && !$allows($record) => TransitionResult::phaseNotAllowed($record),
+                default => null,
+            };
 
-            if ($refuseTerminal && $record->isTerminal()) {
-                return TransitionResult::alreadyTerminal($record);
-            }
+            if (null !== $refusal) {
+                $transaction->rollBack();
 
-            if (null !== $allows && !$allows($record)) {
-                return TransitionResult::phaseNotAllowed($record);
+                return $refusal;
             }
 
             $written = $this->db->createCommand()->update($this->table, $columns($record), [
@@ -497,9 +510,16 @@ final class DbLedger implements LedgerCommandInterface, LedgerQueryInterface
 
             /** @var array<string, mixed> $after */
             $after = $this->row($identity);
+            $transaction->commit();
 
             return TransitionResult::accepted(self::record($after));
-        });
+        } catch (Throwable $error) {
+            if ($transaction->isActive()) {
+                $transaction->rollBack();
+            }
+
+            throw $error;
+        }
     }
 
     /**
@@ -606,6 +626,7 @@ final class DbLedger implements LedgerCommandInterface, LedgerQueryInterface
                 self::readInt($row['process_pid']),
                 null === $row['process_boot_id'] ? null : self::readText($row['process_boot_id']),
                 null === $row['process_started_at'] ? null : self::readText($row['process_started_at']),
+                null === $row['process_attempt'] ? null : max(1, self::readInt($row['process_attempt'])),
             ),
             outcome: null === $row['outcome'] ? null : ExecutionOutcome::from(self::readText($row['outcome'])),
             admittedAt: self::readDate(self::readText($row['admitted_at'])),

@@ -136,7 +136,7 @@ final class InMemoryLedger implements LedgerCommandInterface, LedgerQueryInterfa
                 // not that the work is still to be heard from.
                 phase: $record->isTerminal() ? ExecutionPhase::Terminal : ExecutionPhase::Launched,
                 launch: $launch,
-                process: $process,
+                process: $process?->launchedBy($record->attempt),
             ),
         );
 
