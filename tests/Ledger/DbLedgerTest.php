@@ -294,7 +294,41 @@ final class DbLedgerTest extends LedgerContractTestCase
         );
     }
 
+    public function testARefusedTransitionLeavesTheRowAsItWas(): void
+    {
+        $ledger = $this->ledger();
+        $identity = $this->identity();
+
+        $record = $ledger->admit($identity, 'rev-1', $this->at(), $this->at('+1 hour'));
+        $ledger->claim($identity, $record->authority, $this->at());
+
+        $row = fn(): ?array => $this->connection()
+            ->createCommand('SELECT * FROM scheduler_execution')
+            ->queryOne();
+        $before = $row();
+
+        // Refused for the phase, for the authority, and for an execution that is not there.
+        $this->assertSame(TransitionStatus::PhaseNotAllowed, $ledger->claim($identity, $record->authority, $this->at())->status);
+        $this->assertSame(
+            TransitionStatus::StaleAuthority,
+            $ledger->recordOutcome($identity, ExecutionAuthority::forAttempt($identity, 2), ExecutionOutcome::Done, $this->at())->status,
+        );
+        $this->assertSame(
+            TransitionStatus::Missing,
+            $ledger->claim($this->identity(taskId: 'another'), $record->authority, $this->at())->status,
+        );
+
+        $this->assertSame($before, $row());
+
+        $ledger->recordOutcome($identity, $record->authority, ExecutionOutcome::Done, $this->at());
+
+        $this->assertSame(TransitionStatus::AlreadyTerminal, $ledger->claim($identity, $record->authority, $this->at())->status);
+        $this->assertNotSame($before, $after = $row(), 'an accepted one does change it');
+        $this->assertSame($after, $row());
+    }
+
     #[RequiresPhpExtension('pcntl')]
+    #[RequiresPhpExtension('posix')]
     public function testAnOutcomeAndAReleaseOfOneExecutionAtOnceBothLand(): void
     {
         $ledger = $this->ledger();
