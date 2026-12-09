@@ -574,11 +574,14 @@ $ledger->createTable(); // once; an application with migrations writes the table
 The ledger commits each record before it returns, so it is refused inside a transaction the
 application has open on the same connection: give it a connection of its own.
 
-Any other driver that package has works the same way. `InMemoryLedger` implements the same two
-interfaces and survives nothing, which makes it the right choice for a single process and the
-wrong one for the recovery a ledger exists for, and an application keeping executions in its own
-tables implements `LedgerCommandInterface` and `LedgerQueryInterface` itself and installs
-neither package. Whatever implements them has to pass `LedgerContractTestCase`, which is the
+SQLite is the only driver `DbLedger` is tested on, and the only one it supports. The other
+drivers of that package are not: none of them has run the contract tests, and Oracle is known not
+to pass them, because two first admissions at once can end in a duplicate key error there and an
+empty string is stored as `NULL`. `InMemoryLedger` implements the same two interfaces and
+survives nothing, which makes it the right choice for a single process and the wrong one for the
+recovery a ledger exists for, and an application keeping executions in its own tables implements
+`LedgerCommandInterface` and `LedgerQueryInterface` itself and installs neither package.
+Whatever implements them has to pass `LedgerContractTestCase`, which is the
 cases the planner relies on: idempotent admission, an authority that fences the attempt it
 replaced, a first outcome that later observations cannot overwrite, and backlog queries bounded
 and scoped to one source.

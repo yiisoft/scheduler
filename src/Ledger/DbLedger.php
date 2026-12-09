@@ -30,9 +30,12 @@ use const SORT_ASC;
  *
  * The default persistent store, and the one an application gets by installing `yiisoft/db-sqlite`
  * and pointing this at a file: SQLite gives transactions without a server to operate, which is
- * all the ledger asks of a database. Nothing here is SQLite-specific, so the same class runs on
- * any driver that package has, and an application that would rather use its own ORM implements
- * {@see LedgerCommandInterface} and {@see LedgerQueryInterface} instead and never loads this.
+ * all the ledger asks of a database. SQLite is also the only driver it is tested on. Nothing here
+ * is written for SQLite alone, but no other driver is supported until the contract tests run on
+ * it, and Oracle is known not to pass them: two first admissions at once can end in a duplicate
+ * key error there, and an empty string is stored as NULL. An application that would rather use
+ * its own ORM implements {@see LedgerCommandInterface} and {@see LedgerQueryInterface} instead
+ * and never loads this.
  *
  * Every command is a transaction of its own, begun and committed here, and one that finds a
  * transaction already open on the connection is refused: what the ledger returns has to be in
@@ -524,9 +527,15 @@ final class DbLedger implements LedgerCommandInterface, LedgerQueryInterface
 
             /** @var array<string, mixed> $after */
             $after = $this->row($identity);
+
+            // Read into a record before the commit and not after it: a row that cannot be read
+            // back, such as one holding a date past the year 9999, throws here and is rolled
+            // back, where after the commit the caller would be told of an error about a change
+            // the ledger keeps.
+            $accepted = TransitionResult::accepted(self::record($after));
             $transaction->commit();
 
-            return TransitionResult::accepted(self::record($after));
+            return $accepted;
         } catch (Throwable $error) {
             if ($transaction->isActive()) {
                 $transaction->rollBack();
