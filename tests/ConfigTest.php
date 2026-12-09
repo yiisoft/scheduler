@@ -18,8 +18,14 @@ use Symfony\Component\Console\Output\OutputInterface;
 use Yiisoft\Queue\Message\GenericMessage;
 use Yiisoft\Queue\Message\MessageInterface;
 use Yiisoft\Queue\MessageStatus;
+use Yiisoft\Db\Sqlite\Connection;
+use Yiisoft\Db\Sqlite\Driver;
 use Yiisoft\Queue\QueueProducerInterface;
 use Yiisoft\Scheduler\Exception\LogicException;
+use Yiisoft\Scheduler\Exception\RuntimeException as SchedulerRuntimeException;
+use Yiisoft\Scheduler\Ledger\DbLedger;
+use Yiisoft\Scheduler\Ledger\InMemoryLedger;
+use Yiisoft\Scheduler\Ledger\LedgerCommandInterface;
 use Yiisoft\Scheduler\Handler\CallableTaskHandler;
 use Yiisoft\Scheduler\Handler\QueueTaskHandler;
 use Yiisoft\Scheduler\Handler\TaskHandlerInterface;
@@ -32,6 +38,10 @@ use Yiisoft\Scheduler\Tests\Support\StubContainer;
 use Yiisoft\Scheduler\Tests\Support\TestClock;
 
 use function dirname;
+use function microtime;
+use function usleep;
+
+use const PHP_BINARY;
 
 final class ConfigTest extends TestCase
 {
@@ -103,6 +113,69 @@ final class ConfigTest extends TestCase
         $scheduler = $this->schedulerFactory([])($container);
 
         $this->assertFalse($scheduler->getSchedules()['default']->isStateful());
+    }
+
+    public function testScheduleKeepsTheLedgerOfTheContainer(): void
+    {
+        $ledger = new InMemoryLedger();
+        $container = new StubContainer([
+            ClockInterface::class => new TestClock(),
+            TaskHandlerInterface::class => new CallableTaskHandler(),
+            LedgerCommandInterface::class => $ledger,
+        ]);
+
+        $scheduler = $this->schedulerFactory([])($container);
+
+        $this->assertSame($ledger, $scheduler->getSchedules()['default']->getLedger());
+    }
+
+    public function testDueTasksGoToTheConfiguredWorkerCommand(): void
+    {
+        $clock = new TestClock();
+        $ledger = new DbLedger(new Connection(new Driver('sqlite::memory:')));
+        $ledger->createTable();
+        $container = new StubContainer([
+            ClockInterface::class => $clock,
+            TaskHandlerInterface::class => new CallableTaskHandler(),
+            // A ledger a worker could read from a process of its own. One kept in this
+            // process's memory would have the tasks run here instead.
+            LedgerCommandInterface::class => $ledger,
+        ]);
+
+        $ran = 0;
+        $params = require dirname(__DIR__) . '/config/params.php';
+        $params['yiisoft/scheduler']['tasks'] = [
+            RecurringTask::cron('* * * * *', static function () use (&$ran): void {
+                ++$ran;
+            }),
+        ];
+        // A worker that ends at once without recording anything, which is enough to tell that
+        // the task went to it rather than running here.
+        $params['yiisoft/scheduler']['workerCommand'] = [PHP_BINARY, '-r', 'exit(5);'];
+
+        /** @var Closure(ContainerInterface): Scheduler $factory */
+        $factory = $this->loadDefinitions($params)[Scheduler::class];
+        $scheduler = $factory($container);
+
+        $scheduler->tick();
+        $clock->advance('+1 minute');
+        $scheduler->tick(true);
+
+        $this->assertTrue($scheduler->hasRunningChildren());
+
+        $this->expectException(SchedulerRuntimeException::class);
+        $this->expectExceptionMessage('The worker process exited with code 5 without recording an outcome.');
+
+        try {
+            $deadline = microtime(true) + 15;
+
+            while ($scheduler->hasRunningChildren() && microtime(true) < $deadline) {
+                $scheduler->reapChildren();
+                usleep(10_000);
+            }
+        } finally {
+            $this->assertSame(0, $ran);
+        }
     }
 
     public function testConsoleCommandTaskRunsInTheApplicationOfTheContainer(): void

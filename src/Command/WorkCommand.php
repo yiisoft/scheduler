@@ -15,7 +15,6 @@ use Yiisoft\Scheduler\Scheduler;
 use Yiisoft\Scheduler\TaskContext;
 
 use function extension_loaded;
-use function getmypid;
 use function get_debug_type;
 use function is_numeric;
 use function is_scalar;
@@ -27,18 +26,13 @@ use const SIGTERM;
 
 /**
  * Runs the scheduler as a daemon, sleeping until the next scheduled run instead of polling
- * on a fixed interval. With ext-pcntl, each due task runs in its own forked process, so
- * tasks sharing a due time start together instead of blocking one another, up to the limit
- * --max-processes sets.
+ * on a fixed interval. Given a worker command and a ledger, each due task runs in a fresh
+ * worker process of its own, so tasks sharing a due time start together instead of blocking
+ * one another, up to the limit --max-processes sets.
  */
 #[AsCommand('schedule:work', 'Runs the scheduler as a long-running process.')]
 final class WorkCommand extends Command implements SignalableCommandInterface
 {
-    /**
-     * An error caught in the signal handler, rethrown once the loop has finished.
-     */
-    private ?Throwable $failure = null;
-
     /**
      * What the terminal is told the daemon is doing. Built once the output is known, and
      * kept because the signal handler refreshes it between ticks. Null until the command
@@ -51,9 +45,6 @@ final class WorkCommand extends Command implements SignalableCommandInterface
      * the record back to the work the daemon is no longer taking on.
      */
     private bool $stopping = false;
-
-    /** The process the record belongs to: a forked task is not it. */
-    private int|false $owner = false;
 
     public function __construct(
         private readonly Scheduler $scheduler,
@@ -74,7 +65,7 @@ final class WorkCommand extends Command implements SignalableCommandInterface
             'sequential',
             null,
             InputOption::VALUE_NONE,
-            'Run due tasks one after another instead of forking a process per task.',
+            'Run due tasks one after another instead of starting a worker process per task.',
         );
         $this->addOption(
             'max-processes',
@@ -101,21 +92,8 @@ final class WorkCommand extends Command implements SignalableCommandInterface
     public function handleSignal(int $signal, int|false $previousExitCode = 0): int|false
     {
         if (SIGCHLD === $signal) {
-            // A task process finished; collect its outcome without leaving the loop. A failing
-            // task is not thrown while the loop runs, but a listener told about it may throw.
-            // The handler runs at an arbitrary point of that loop, so nothing must be thrown
-            // from here: it would abort a shutdown halfway through, stranding the remaining
-            // children. Remember the error and let the loop end on its own terms.
-            try {
-                $this->scheduler->reapChildren();
-            } catch (Throwable $error) {
-                $this->failure ??= $error;
-                $this->scheduler->stop();
-            }
-
-            // A task that failed does not end the daemon, and must not report it as stopped.
-            $this->refresh($this->doing());
-
+            // Only wakes the loop, which collects the worker: collecting writes to the ledger,
+            // and a handler could interrupt a ledger transaction.
             return false;
         }
 
@@ -129,7 +107,6 @@ final class WorkCommand extends Command implements SignalableCommandInterface
     protected function execute(InputInterface $input, OutputInterface $output): int
     {
         $status = $this->status = ProgramStatus::of($output, !$input->getOption('no-program-status'));
-        $this->owner = getmypid();
 
         /** @var mixed $sleep */
         $sleep = $input->getOption('sleep');
@@ -185,12 +162,6 @@ final class WorkCommand extends Command implements SignalableCommandInterface
             throw $error;
         }
 
-        if (null !== $this->failure) {
-            $status->error($this->failure->getMessage());
-
-            throw $this->failure;
-        }
-
         $output->writeln('<info>Scheduler stopped.</info>');
         $status->done('Scheduler stopped.');
 
@@ -220,14 +191,12 @@ final class WorkCommand extends Command implements SignalableCommandInterface
     }
 
     /**
-     * Brings the record up to date, where it is still this process's to report.
-     *
-     * A forked task runs the listeners of its schedule as well, and the daemon is not its to
-     * describe; a shutdown has already said what it is doing and is not taking work on.
+     * Brings the record up to date, unless the daemon is on its way out: a shutdown has
+     * already said what it is doing and is not taking work on.
      */
     private function refresh(string $message): void
     {
-        if ($this->stopping || getmypid() !== $this->owner) {
+        if ($this->stopping) {
             return;
         }
 
@@ -241,7 +210,7 @@ final class WorkCommand extends Command implements SignalableCommandInterface
      * checkpoint, which takes the schedule lock and can fail, and this is called from a
      * signal handler. A date written once would also go stale where nothing refreshes it,
      * which is a daemon running its tasks one after another, or any host without ext-pcntl:
-     * there is no child to end and no signal to refresh on. A time in the past reads exactly
+     * there is no worker to end and no signal to refresh on. A time in the past reads exactly
      * like the dead scheduler this is here to tell apart from a live one.
      */
     private function doing(): string

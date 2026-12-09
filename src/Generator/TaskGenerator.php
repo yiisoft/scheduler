@@ -9,7 +9,9 @@ use DateTimeImmutable;
 use Psr\Clock\ClockInterface;
 use Throwable;
 use Yiisoft\Scheduler\Exception\LogicException;
+use WeakMap;
 use Yiisoft\Scheduler\Ledger\ExecutionIdentity;
+use Yiisoft\Scheduler\Ledger\ExecutionRecord;
 use Yiisoft\Scheduler\RecurringTask;
 use Yiisoft\Scheduler\Schedule;
 use Yiisoft\Scheduler\TaskContext;
@@ -18,10 +20,6 @@ use Yiisoft\Scheduler\TaskStatus;
 use function array_map;
 use function count;
 use function end;
-use function hash;
-use function implode;
-use function sprintf;
-use function strlen;
 
 /**
  * Computes which tasks of a schedule are due, in run order.
@@ -60,6 +58,8 @@ final class TaskGenerator
 
     private ?TriggerHeap $heap = null;
     private int $heapRevision = -1;
+    /** @var WeakMap<TaskContext, ExecutionRecord> */
+    private WeakMap $executions;
     private readonly Checkpoint $checkpoint;
     /** @var array<string, int> Task id to insertion index, ordering the runs of a shared due time. */
     private array $indices = [];
@@ -69,6 +69,7 @@ final class TaskGenerator
         private readonly ClockInterface $clock,
     ) {
         $this->checkpoint = new Checkpoint($schedule->getName(), $schedule->getState(), $schedule->getLock());
+        $this->executions = new WeakMap();
     }
 
     public function getSchedule(): Schedule
@@ -150,7 +151,7 @@ final class TaskGenerator
                 // record is not durable yet. A ledger that cannot write throws, the checkpoint
                 // is not reached, and the occurrence stays due for the next process.
                 try {
-                    $revision = $this->admit($task->getId(), $time, $now, $revision);
+                    $execution = $this->admit($task->getId(), $time, $now, $revision);
                 } catch (Throwable $error) {
                     // The occurrence was taken off the pending runs above, and the one after it
                     // may have been put on them, while the checkpoint says nothing of either.
@@ -163,6 +164,10 @@ final class TaskGenerator
                 }
 
                 $context = new TaskContext($this->schedule->getName(), $task->getId(), $task->getTrigger(), $time, $nextTime);
+
+                if (null !== $execution) {
+                    $this->executions[$context] = $execution;
+                }
 
                 // Taken rather than due for anyone reading the schedule while this run is in
                 // flight. resolve() says what became of it, release() gives it back.
@@ -225,13 +230,19 @@ final class TaskGenerator
      *
      * @return bool Whether the run is still this process's to start.
      */
+    /** The ledger record a run was admitted under, or null without a ledger. */
+    public function execution(TaskContext $context): ?ExecutionRecord
+    {
+        return $this->executions[$context] ?? null;
+    }
+
     public function markStarted(TaskContext $context): bool
     {
         return $this->checkpoint->markStarted($context->taskId, $context->triggeredAt, $this->clock->now());
     }
 
     /**
-     * Hands the claim of a forked run over to the child process that is executing it.
+     * Hands the claim of a run over to the worker process that is executing it.
      */
     public function assignChildOwner(TaskContext $context, int $pid): void
     {
@@ -273,65 +284,29 @@ final class TaskGenerator
      * admits the same occurrence again on the next pass and finds what it already wrote.
      *
      * @param string|null $sourceRevision The revision of the schedule, where an occurrence
-     * admitted earlier in the tick has had it worked out already.
-     *
-     * @return string|null That revision, for the occurrences behind this one. Null where there
-     * is no ledger, which is where nothing asks for it.
+     * admitted earlier in the tick has had it worked out already. Set here where it has not,
+     * for the occurrences behind this one.
      */
     private function admit(
         string $taskId,
         DateTimeImmutable $occurrence,
         DateTimeImmutable $now,
-        ?string $sourceRevision,
-    ): ?string {
+        ?string &$sourceRevision,
+    ): ?ExecutionRecord {
         $ledger = $this->schedule->getLedger();
 
         if (null === $ledger) {
             return null;
         }
 
-        $sourceRevision ??= $this->schedule->getRevision() ?? self::revisionOf($this->schedule->tasks());
+        $sourceRevision ??= $this->schedule->getRevision();
 
-        $ledger->admit(
+        return $ledger->admit(
             new ExecutionIdentity($this->schedule->getName(), $taskId, $occurrence),
             $sourceRevision,
             $now,
             $now->add(new DateInterval(self::RECOVERY_WINDOW)),
         );
-
-        return $sourceRevision;
-    }
-
-    /**
-     * What a schedule is, as one value: each task's identifier and what that identifier stands
-     * for.
-     *
-     * The identifiers alone would not say it. One generated from the task describes it already,
-     * but a task given an identifier of its own with {@see RecurringTask::withId()} keeps that
-     * identifier when its trigger or its work changes, and a revision read from identifiers
-     * would call the new configuration the old one.
-     *
-     * Each part is written with its length in front of it, so that no two different lists of
-     * identifiers and definitions are written out the same way. Two tasks that describe
-     * themselves alike are still alike here: this is as exact as
-     * {@see RecurringTask::getDefinition()} and no more.
-     *
-     * @param list<RecurringTask> $tasks
-     */
-    private static function revisionOf(array $tasks): string
-    {
-        $described = array_map(
-            static fn(RecurringTask $task): string => sprintf(
-                '%d:%s:%d:%s',
-                strlen($task->getId()),
-                $task->getId(),
-                strlen($task->getDefinition()),
-                $task->getDefinition(),
-            ),
-            $tasks,
-        );
-
-        return hash('xxh3', implode(',', $described));
     }
 
     private function heap(): TriggerHeap

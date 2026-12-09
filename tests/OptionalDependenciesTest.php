@@ -44,6 +44,7 @@ final class OptionalDependenciesTest extends TestCase
                 'src/Command/ProgramStatus.php',
                 'src/Command/RunCommand.php',
                 'src/Command/WorkCommand.php',
+                'src/Command/WorkerCommand.php',
                 'src/Handler/ConsoleTaskHandler.php',
             ],
             self::filesNaming('Symfony', 'symfony/console'),

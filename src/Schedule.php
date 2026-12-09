@@ -11,8 +11,13 @@ use Yiisoft\Scheduler\Lock\LockInterface;
 use Yiisoft\Scheduler\Lock\MutexLock;
 use Throwable;
 use Yiisoft\Scheduler\Ledger\LedgerCommandInterface;
+use Yiisoft\Scheduler\Ledger\LedgerQueryInterface;
 
 use function array_key_exists;
+use function array_map;
+use function hash;
+use function implode;
+use function strlen;
 use function is_int;
 use function max;
 use function array_values;
@@ -27,6 +32,7 @@ final class Schedule
     private array $tasks = [];
     private ?LockInterface $lock = null;
     private ?CacheInterface $state = null;
+    /** @var (LedgerCommandInterface&LedgerQueryInterface)|null A nullable intersection is PHP 8.2. */
     private ?LedgerCommandInterface $ledger = null;
     private ?string $revision = null;
     private bool $onlyLastMissedRun = false;
@@ -72,6 +78,11 @@ final class Schedule
         return array_values($this->tasks);
     }
 
+    public function getTask(string $id): ?RecurringTask
+    {
+        return $this->tasks[$id] ?? null;
+    }
+
     public function getName(): string
     {
         return $this->name;
@@ -98,7 +109,7 @@ final class Schedule
      * occurrence is emitted before its record is written, so a process that dies between the
      * two leaves work the ledger knows about rather than work nothing remembers.
      */
-    public function ledger(LedgerCommandInterface $ledger): static
+    public function ledger(LedgerCommandInterface&LedgerQueryInterface $ledger): static
     {
         $this->ledger = $ledger;
 
@@ -239,6 +250,8 @@ final class Schedule
 
     /**
      * @internal
+     *
+     * @return (LedgerCommandInterface&LedgerQueryInterface)|null
      */
     public function getLedger(): ?LedgerCommandInterface
     {
@@ -246,11 +259,29 @@ final class Schedule
     }
 
     /**
-     * @internal
+     * The revision occurrences are admitted under, and the one a worker has to find the
+     * schedule at to run one of them: the one given with {@see revision()}, or else each
+     * task's id and definition as one hash. Definitions are included because a task given its
+     * own id with {@see RecurringTask::withId()} keeps it when changed.
      */
-    public function getRevision(): ?string
+    public function getRevision(): string
     {
-        return $this->revision;
+        if (null !== $this->revision) {
+            return $this->revision;
+        }
+
+        $described = array_map(
+            static fn(RecurringTask $task): string => sprintf(
+                '%d:%s:%d:%s',
+                strlen($task->getId()),
+                $task->getId(),
+                strlen($task->getDefinition()),
+                $task->getDefinition(),
+            ),
+            $this->tasks(),
+        );
+
+        return hash('xxh3', implode(',', $described));
     }
 
     /**

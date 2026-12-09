@@ -178,32 +178,16 @@ or as a daemon:
 php yii schedule:work
 ```
 
-The daemon sleeps until the next scheduled run instead of polling on a fixed interval, and
-(with `ext-pcntl`) forks a child process per due task, so tasks sharing a due time run in
-parallel instead of blocking one another. Pass `--sequential` to run due tasks one after
-another as before, or `--max-processes` to cap how many run at once.
+The daemon sleeps until the next scheduled run instead of polling on a fixed interval. Given a
+worker command and a ledger (see [Worker processes](#worker-processes)), it starts a fresh worker
+process per due task, so tasks sharing a due time run in parallel instead of blocking one
+another. Without either, it runs due tasks one after another and says so once in the log. Pass
+`--sequential` to run them one after another anyway, or `--max-processes` to cap how many run at
+once.
 
 A failing task does not stop the daemon: the failure goes to the `FailureEvent` listeners
 and to the log as an error, while the other tasks carry on. Make sure the application has a
 PSR-3 logger, or handle `FailureEvent`, to hear about it.
-
-A few things to know about the forked mode:
-
-- a task's return value cannot cross the process boundary, so `PostRunEvent` and the `after`
-  listeners receive `null` as the result; a failure is reported as the child's exit status;
-- a child inherits the parent's open connections and sockets, so a task that talks to a
-  database or similar should acquire its own connection rather than reuse one opened before
-  the fork — or push the work to the queue, which is fast enough to do in the parent. To keep
-  the parent's own resources out of it, the child does not go through PHP's shutdown at all:
-  no destructors, no `register_shutdown_function` callbacks, its own included, so a task that
-  needs to clean up after itself should do so before it returns;
-- a task whose previous run is still going is skipped instead of being started a second time,
-  so one that takes longer than its own interval cannot pile up a process per due time.
-  `--max-processes` caps the total as well: once that many are running, the next due task
-  waits for a slot instead of being started alongside them;
-- stopping the daemon asks the running tasks to stop with `SIGTERM` and waits five seconds for
-  them before resorting to `SIGKILL`. That needs `ext-posix`; without it they are left running,
-  to finish on their own.
 
 `schedule:run` exits between runs, so a persisted checkpoint is the only way for it to tell
 which runs already happened: it requires a stateful schedule and reports an error without one.
@@ -271,6 +255,127 @@ never puts it off, so a claim whose process is still there is taken back once th
 out as well. A process being alive is no promise that the run is: a pid is given to something
 else once the process it belonged to is gone, and a claim waiting on one of those would stand
 forever.
+
+## Worker processes
+
+A worker is a new PHP process started with a command the application configures, not a copy of
+the daemon. It builds its own application, opens its own connections, and shares nothing with
+the daemon but standard output and error. The command is configured rather than worked out from
+the running daemon, because the daemon's binary and script alone would drop the `-d` flags and
+ini settings it was started with.
+
+Workers need a ledger: a worker runs a task only when the ledger holds that run as launched in
+that very process, under the attempt it was handed. The daemon admits the run, claims it,
+starts the worker and records the launch, and only then hands the worker its envelope on
+standard input: a small JSON object naming the execution and the attempt, nothing else. The
+worker then checks, in this order, before it runs anything:
+
+1. the envelope's shape and size, before anything of the application is built;
+2. the ledger: the attempt is the current one, its launch is recorded as started, and the
+   process it was recorded for is this one;
+3. the schedule it loads reads the same as the one the run was admitted under. A worker that
+   loaded a changed configuration does not run the task under it.
+
+The process the daemon starts has to be the worker itself. A wrapper that forks PHP rather than
+`exec`s it, such as a shell script without `exec`, `sudo` or `timeout`, runs the
+worker in another process, and every run is refused at step 2.
+
+The record keeps two moments of an attempt: when its launch was recorded, and when its worker
+recorded that it was beginning the task, which it does before running it. They are what a limit
+on how long a worker may take to begin, or to finish, is measured from; nothing enforces one
+yet.
+
+A worker refused at any step exits without running the task, with one of the `Worker::EXIT_*`
+codes, and the daemon reports it as a failure. The outcome the worker records in the ledger is
+what the daemon reports once the worker is gone. The exit status is only evidence that the
+process ended, so a worker that dies without recording an outcome is a failure, and its record
+stays open for recovery.
+
+The planner and its workers have to read one durable ledger. `InMemoryLedger` lives in the
+process that made it, so a worker would find it empty and refuse every run: a schedule given
+one has its tasks run one after another in the daemon instead, with a warning.
+
+A worker runs an occurrence only where the schedule it loads has the revision the occurrence
+was admitted under. Name the deployment with `$schedule->revision()` to make that mean the
+deployed code, rather than the task definitions the schedule can see of itself: see
+[the execution ledger](#the-execution-ledger).
+
+A task that runs in the daemon itself, because the tick was not concurrent or the schedule has
+no ledger a worker can read, is still recorded in the ledger where there is one: the occurrence
+is claimed, said to have launched no worker, and given its outcome, so nothing is left open for
+recovery and work the ledger already has an outcome for is not done a second time.
+
+`Scheduler::reapChildren()` writes to the ledger, so call it from the loop and not from a
+`SIGCHLD` handler, which could land inside a ledger transaction. `schedule:work` has its
+handler do no more than wake the loop.
+
+With the Yii configuration, register a ledger in the container and set the command:
+
+```php
+// config/params.php
+'yiisoft/scheduler' => [
+    'workerCommand' => ['/usr/bin/php', '-d', 'memory_limit=512M', '/app/yii', 'schedule:worker'],
+],
+
+// config/di.php
+LedgerCommandInterface::class => static fn(ConnectionInterface $db) => new DbLedger($db),
+```
+
+Without a framework, the worker entrypoint reads its envelope first and builds the schedule and
+the handler only once the ledger agrees:
+
+```php
+// worker.php
+require __DIR__ . '/vendor/autoload.php';
+
+try {
+    $envelope = WorkerEnvelope::read(STDIN);
+} catch (InvalidWorkerEnvelopeException) {
+    exit(Worker::EXIT_INVALID_ENVELOPE);
+}
+
+$worker = new Worker(new DbLedger($connection), new SystemClock(), $logger);
+
+exit($worker->run(
+    $envelope,
+    static fn(string $name): ?Schedule => buildSchedule($name),
+    static fn(): TaskHandlerInterface => buildHandler(),
+));
+```
+
+and the daemon is given the command that runs it:
+
+```php
+$scheduler = new Scheduler(
+    [$schedule->ledger($ledger)],
+    $handler,
+    $clock,
+    $dispatcher,
+    $logger,
+    new WorkerLauncher(['/usr/bin/php', __DIR__ . '/worker.php']),
+);
+```
+
+Closures work as tasks of a worker as long as the worker builds them from the same file the
+daemon does: a closure is identified by the file and line it is written on.
+
+A few more things to know:
+
+- a task's return value cannot cross the process boundary, so `PostRunEvent` and the `after`
+  listeners receive `null` as the result. The `before` listeners and `PreRunEvent` run in the
+  daemon, so cancelling a run never starts a process;
+- a task whose previous run is still going is skipped instead of being started a second time,
+  so one that takes longer than its own interval cannot pile up a process per due time.
+  `--max-processes` caps the total as well: once that many are running, the next due task
+  waits for a slot instead of being started alongside them;
+- stopping the daemon asks the running workers to stop with `SIGTERM` and waits five seconds
+  for them before resorting to `SIGKILL`. A worker owns its own process and nothing else: what
+  the task started in turn is the task's to stop;
+- a worker outlives a daemon that dies. It still holds the run it was launched for and records
+  its outcome, and its process stays held in the ledger, since nobody was left to see it end;
+- the worker is named after its run, `scheduler worker: task report of schedule default at
+  2026-01-01T00:01:00+00:00, attempt 1`, so `ps` tells workers apart. The name proves nothing:
+  the ledger is what says which process holds which run.
 
 ## Without a framework
 
@@ -436,12 +541,14 @@ The checkpoint records how far the schedule got. The ledger is a record of each 
 when it was admitted, which attempt holds it, whether a process was started, and what the work
 came to.
 
-That is what the ledger can hold, and more than the scheduler writes to it yet. Giving a
-schedule a ledger turns on admission: the record of an occurrence is written, with the revision
-it was admitted under, before the occurrence is emitted. The scheduler does not yet claim an
-execution, record its launch or its outcome, or read the ledger back after a restart; those are
-the parts of `LedgerCommandInterface` and `LedgerQueryInterface` the work that follows is built
-on, and they are there, with their contract tests, so that it has something settled to build on.
+That is what the ledger can hold, and more than the scheduler does with it yet. With a ledger
+the scheduler writes the record of an occurrence, with the revision it was admitted under,
+before the occurrence is emitted; it claims the occurrence before it starts or runs it; it
+records the launch of a worker, and the worker records that it is beginning the work and what
+the work came to; and it gives the process up once the worker is gone. It does not yet recover
+what a planner that died left unfinished: nothing reauthorizes an execution or acts on one whose
+launch was never resolved, which is what those parts of `LedgerCommandInterface` and
+`LedgerQueryInterface` are there for.
 
 ```php
 $schedule = (new Schedule())

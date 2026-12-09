@@ -138,6 +138,8 @@ final class DbLedger implements LedgerCommandInterface, LedgerQueryInterface
                 'admitted_at' => self::writeDate($at),
                 'recovery_deadline' => self::writeDate($recoveryDeadline),
                 'claimed_at' => null,
+                'launched_at' => null,
+                'started_at' => null,
                 'resolved_at' => null,
                 'may_have_run_before' => false,
                 'writes' => 0,
@@ -217,6 +219,7 @@ final class DbLedger implements LedgerCommandInterface, LedgerQueryInterface
                 'phase' => $record->isTerminal() ? ExecutionPhase::Terminal->value : ExecutionPhase::Launched->value,
                 'unresolved' => !$record->isTerminal() || null !== $process,
                 'launch' => $launch->value,
+                'launched_at' => self::writeDate($at),
                 'process_host' => $process?->host,
                 'process_pid' => $process?->pid,
                 'process_boot_id' => $process?->bootId,
@@ -232,6 +235,22 @@ final class DbLedger implements LedgerCommandInterface, LedgerQueryInterface
         }
 
         return $result;
+    }
+
+    public function recordStart(
+        ExecutionIdentity $identity,
+        ExecutionAuthority $authority,
+        DateTimeImmutable $at,
+    ): TransitionResult {
+        return $this->transition(
+            $identity,
+            $authority,
+            true,
+            static fn(ExecutionRecord $record): bool => ExecutionPhase::Launched === $record->phase
+                && LaunchFact::Started === $record->launch
+                && null === $record->startedAt,
+            static fn(): array => ['started_at' => self::writeDate($at)],
+        );
     }
 
     public function recordOutcome(
@@ -314,6 +333,9 @@ final class DbLedger implements LedgerCommandInterface, LedgerQueryInterface
                 'phase' => ExecutionPhase::Admitted->value,
                 'launch' => LaunchFact::None->value,
                 'claimed_at' => null,
+                // The moments of the attempt before it are that attempt's.
+                'launched_at' => null,
+                'started_at' => null,
             ],
         );
     }
@@ -383,6 +405,8 @@ final class DbLedger implements LedgerCommandInterface, LedgerQueryInterface
                 'admitted_at' => ColumnBuilder::string(26)->notNull(),
                 'recovery_deadline' => ColumnBuilder::string(26)->notNull(),
                 'claimed_at' => ColumnBuilder::string(26),
+                'launched_at' => ColumnBuilder::string(26),
+                'started_at' => ColumnBuilder::string(26),
                 'resolved_at' => ColumnBuilder::string(26),
                 'may_have_run_before' => ColumnBuilder::boolean()->notNull(),
                 // How many commands have taken the row. Counted so that taking it always
@@ -638,6 +662,8 @@ final class DbLedger implements LedgerCommandInterface, LedgerQueryInterface
             claimedAt: null === $row['claimed_at'] ? null : self::readDate(self::readText($row['claimed_at'])),
             resolvedAt: null === $row['resolved_at'] ? null : self::readDate(self::readText($row['resolved_at'])),
             mayHaveRunBefore: self::readBool($row['may_have_run_before']),
+            launchedAt: null === $row['launched_at'] ? null : self::readDate(self::readText($row['launched_at'])),
+            startedAt: null === $row['started_at'] ? null : self::readDate(self::readText($row['started_at'])),
         );
     }
 
