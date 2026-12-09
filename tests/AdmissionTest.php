@@ -175,7 +175,7 @@ final class AdmissionTest extends TestCase
         $ledger->releaseProcess(
             $occupant,
             ExecutionAuthority::forAttempt($occupant, 1),
-            new LaunchDescription('elsewhere', 4242),
+            new LaunchDescription('elsewhere', 4242, attempt: 1),
             null,
             $clock->now(),
         );

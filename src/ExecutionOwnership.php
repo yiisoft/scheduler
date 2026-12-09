@@ -148,9 +148,17 @@ final class ExecutionOwnership
         }
 
         $identity = self::identityOf($context);
-        $ledger->recordOutcome($identity, $authority, self::outcomeOf($status), $at);
+        $held = $ledger->recordOutcome($identity, $authority, self::outcomeOf($status), $at)->record?->process;
+        $process = self::processOf($pid);
 
-        return $ledger->releaseProcess($identity, $authority, self::processOf($pid), $observation, $at);
+        // Given up as the ledger described it, which is with the attempt that launched it:
+        // that is what a release has to name. Only where it is the process this planner
+        // collected; any other is not this planner's to give up, and the ledger refuses.
+        if (null !== $held && !$held->contradicts($process)) {
+            $process = $held;
+        }
+
+        return $ledger->releaseProcess($identity, $authority, $process, $observation, $at);
     }
 
     /**
