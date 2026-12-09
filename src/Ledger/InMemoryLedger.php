@@ -257,6 +257,17 @@ final class InMemoryLedger implements LedgerCommandInterface, LedgerQueryInterfa
         );
     }
 
+    public function occupying(string $source, int $limit, ?ExecutionIdentity $after = null): array
+    {
+        return $this->page(
+            $source,
+            $limit,
+            $after,
+            static fn(ExecutionRecord $record): bool => $record->holdsProcess()
+                || ExecutionPhase::Claimed === $record->phase,
+        );
+    }
+
     /**
      * @param bool $refuseTerminal Whether an outcome already recorded forbids the change.
      * @param callable(ExecutionRecord): bool|null $allows What the record has to be for the

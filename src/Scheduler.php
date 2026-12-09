@@ -18,8 +18,13 @@ use Yiisoft\Scheduler\Exception\LogicException;
 use Yiisoft\Scheduler\Exception\RuntimeException;
 use Yiisoft\Scheduler\Generator\TaskGenerator;
 use Yiisoft\Scheduler\Handler\TaskHandlerInterface;
+use Yiisoft\Scheduler\Ledger\ExecutionAuthority;
+use Yiisoft\Scheduler\Ledger\ProcessObservation;
+use Yiisoft\Scheduler\Ledger\TransitionResult;
+use Yiisoft\Scheduler\Ledger\TransitionStatus;
 
 use function array_key_exists;
+use function array_key_first;
 use function array_keys;
 use function array_slice;
 use function array_map;
@@ -76,11 +81,48 @@ final class Scheduler
      */
     private const CHILD_POLL_SECONDS = 0.5;
 
+    /**
+     * How long a schedule that had to leave a run due is left alone by the loop before its
+     * admission is tried again, in seconds, and the most that wait grows to as it doubles.
+     *
+     * A run left due is due at once, and a loop that slept until the next due run would not
+     * sleep at all: it would read the ledger, give the run back and log that, as fast as it
+     * could, for as long as somebody else holds the room.
+     */
+    private const ADMISSION_RETRY_SECONDS = 1;
+    private const ADMISSION_RETRY_LIMIT_SECONDS = 30;
+
+    /**
+     * How many executions given back are remembered per schedule for a ledger read that still
+     * shows them. Past this the oldest is forgotten, which is where a read that far behind
+     * stops being something a tick can correct for.
+     */
+    private const RELEASED_KEPT = 1_000;
+
     /** @var array<string, TaskGenerator> */
     private array $generators = [];
     private bool $shouldStop = false;
     /** @var array<int, array{RecurringTask, TaskContext}> Child process id to its task and context. */
     private array $children = [];
+    /** @var array<int, ExecutionAuthority> Child process id to the authority its run is held under. */
+    private array $authorities = [];
+    /** @var array<string, Admission> Schedule name to what it may start, for the tick at hand. */
+    private array $admissions = [];
+    /**
+     * @var array<string, array<array-key, true>> Schedule name to the keys of the executions
+     * whose process this planner gave back, kept until a read of the ledger stops showing them
+     * as holding one.
+     */
+    private array $released = [];
+    /**
+     * @var array<string, array{DateTimeImmutable, int}> Schedule name to when the loop tries its
+     * admission again after leaving a run due, and the seconds it waited to get there.
+     */
+    private array $retries = [];
+    /** @var array<string, true> The schedules that left a run due in the tick at hand. */
+    private array $deferred = [];
+    /** Whether a child was collected whose schedule was waiting for room. */
+    private bool $roomFreed = false;
     private bool $terminating = false;
     /**
      * Whether run() is driving the ticks. A task failure is then only logged, not thrown:
@@ -136,6 +178,12 @@ final class Scheduler
      */
     public function tick(bool $concurrent = false, ?int $maxProcesses = null): int
     {
+        // What the ledger holds is read once per tick and counted up from there, so a tick
+        // starting ten runs does not ask ten times what is already running.
+        $this->forgetCaughtUp();
+        $this->admissions = [];
+        $this->deferred = [];
+
         if (!$concurrent || !self::supportsForking()) {
             $count = 0;
             $failure = null;
@@ -144,9 +192,19 @@ final class Scheduler
             // error would leave its own run unrecorded and the tasks behind it not started, so
             // a process started anew for every tick would retry that one task forever and never
             // get to the others. Collect the first failure and report it once all of them ran.
-            foreach ($this->generators as $generator) {
+            foreach ($this->generators as $name => $generator) {
+                if ($this->isBackingOff($name)) {
+                    continue;
+                }
+
                 try {
                     foreach ($generator->getTasks() as $context => $task) {
+                        $authority = null;
+
+                        if (!$this->admit($task, $context, $authority, async: false)) {
+                            continue;
+                        }
+
                         ++$count;
 
                         try {
@@ -159,7 +217,7 @@ final class Scheduler
                         // Recorded after the run, so a checkpoint that cannot be written is
                         // reported behind the task's own failure rather than instead of it.
                         try {
-                            $this->resolve($context, $status);
+                            $this->settle($context, $authority, $status);
                         } catch (Throwable $error) {
                             $failure = $this->firstFailure($failure, $error);
                         }
@@ -183,7 +241,11 @@ final class Scheduler
 
         // As above, a schedule that fails keeps neither the other schedules nor its own runs
         // emitted so far from being started.
-        foreach ($this->generators as $generator) {
+        foreach ($this->generators as $name => $generator) {
+            if ($this->isBackingOff($name)) {
+                continue;
+            }
+
             try {
                 foreach ($generator->getTasks() as $context => $task) {
                     $due[] = [$task, $context];
@@ -231,7 +293,13 @@ final class Scheduler
                     continue;
                 }
 
-                $this->forkTask($task, $context, $failure);
+                $authority = null;
+
+                if (!$this->admit($task, $context, $authority, async: true)) {
+                    continue;
+                }
+
+                $this->forkTask($task, $context, $authority, $failure);
             } catch (Throwable $error) {
                 $failure = $this->firstFailure($failure, $error);
             }
@@ -397,6 +465,25 @@ final class Scheduler
         );
     }
 
+    /**
+     * The code a child exited with, or null where it did not exit at all. A wait status that
+     * says nothing of either is answered with null rather than guessed at.
+     */
+    private static function exitCodeOf(int $status): ?int
+    {
+        $code = pcntl_wifexited($status) ? pcntl_wexitstatus($status) : false;
+
+        return false === $code ? null : $code;
+    }
+
+    /** The signal a child was terminated by, or null where it was not. */
+    private static function signalOf(int $status): ?int
+    {
+        $signal = pcntl_wifsignaled($status) ? pcntl_wtermsig($status) : false;
+
+        return false === $signal ? null : $signal;
+    }
+
     private static function supportsForking(): bool
     {
         return extension_loaded('pcntl') && function_exists('pcntl_fork');
@@ -408,7 +495,7 @@ final class Scheduler
      */
     private function computeSleep(float $fallback): float
     {
-        $next = $this->nextRunDate();
+        $next = $this->nextAttemptDate();
 
         if (null === $next) {
             return $fallback;
@@ -421,14 +508,93 @@ final class Scheduler
     }
 
     /**
+     * The soonest moment a schedule has something for the loop to do: its next pending run, or
+     * the end of the wait it is under after leaving a run due, whichever is later.
+     *
+     * Asked of each schedule on its own, so one waiting for room does not keep the loop from
+     * waking for the others.
+     */
+    private function nextAttemptDate(): ?DateTimeImmutable
+    {
+        $next = null;
+
+        foreach ($this->generators as $name => $generator) {
+            $date = $generator->getNextRunDate();
+
+            if (null === $date) {
+                continue;
+            }
+
+            $retry = $this->retries[$name][0] ?? null;
+
+            if (null !== $retry && $retry > $date) {
+                $date = $retry;
+            }
+
+            if (null === $next || $date < $next) {
+                $next = $date;
+            }
+        }
+
+        return $next;
+    }
+
+    /**
+     * Whether the loop is leaving this schedule alone for now, after it left a run due.
+     *
+     * Only the loop waits. A tick called for is the caller asking now, and is answered now.
+     */
+    private function isBackingOff(string $scheduleName): bool
+    {
+        if (!$this->looping) {
+            return false;
+        }
+
+        $retry = $this->retries[$scheduleName][0] ?? null;
+
+        return null !== $retry && $retry > $this->clock->now();
+    }
+
+    /**
+     * Notes that a schedule left a run due, so the loop waits before asking again: a second,
+     * and twice as long each time it asks and is turned away again, up to the limit.
+     */
+    private function backOff(string $scheduleName): void
+    {
+        if (isset($this->deferred[$scheduleName])) {
+            return;
+        }
+
+        $this->deferred[$scheduleName] = true;
+        $wait = isset($this->retries[$scheduleName])
+            ? min($this->retries[$scheduleName][1] * 2, self::ADMISSION_RETRY_LIMIT_SECONDS)
+            : self::ADMISSION_RETRY_SECONDS;
+
+        $this->retries[$scheduleName] = [$this->clock->now()->modify(sprintf('+%d seconds', $wait)), $wait];
+    }
+
+    /**
+     * Ends the wait of a schedule that started a run, unless the same tick also left one due.
+     */
+    private function admitted(string $scheduleName): void
+    {
+        if (!isset($this->deferred[$scheduleName])) {
+            unset($this->retries[$scheduleName]);
+        }
+    }
+
+    /**
      * Sleeps until the deadline, waking up early when a signal (a stop request or a finished
      * child, when a SIGCHLD handler is registered) interrupts the sleep.
      */
     private function sleep(float $seconds): void
     {
         $deadline = hrtime(true) + (int) ($seconds * 1_000_000_000);
+        $this->roomFreed = false;
 
-        while (!$this->shouldStop) {
+        // A child collected for a schedule that was waiting for room ends the sleep as well:
+        // the room it was waiting for may be the room that child just gave back.
+        while (!$this->shouldStop && !$this->roomFreed) {
             $remaining = ($deadline - hrtime(true)) / 1_000_000_000;
 
             if ($remaining <= 0) {
@@ -494,6 +660,335 @@ final class Scheduler
         }
 
         return $first;
+    }
+
+    /**
+     * Whether this run may be started here and now, and under which authority.
+     *
+     * Four answers, and only the first of them starts anything:
+     *
+     * - there is room and the task is not already running: the run is this planner's, claimed
+     *   in the ledger where there is one;
+     * - the task is already running and says its runs do not overlap: the run is recorded as
+     *   skipped, which is a decision about that occurrence and moves the schedule past it;
+     * - the ledger says the occurrence is another planner's, or is finished: the schedule moves
+     *   past it with what the ledger says became of it, and nothing is run;
+     * - the source has no room, or nothing can be said for certain of the task or of the
+     *   record: the run is given back, so nothing is acknowledged and it is due again.
+     *
+     * The occurrence is claimed in the ledger before anything is decided for it in writing, a
+     * skip and a run made in this process included: a claim is taken once, so of two planners
+     * holding the same occurrence one records its decision and the other is told it is not its
+     * to make. A run made in this process then says at once that it launched nothing, which is
+     * what keeps it from counting as a worker: it holds no process and takes no capacity, being
+     * the tick, and the tick is one run at a time.
+     *
+     * @param ExecutionAuthority|null $authority Set to the authority the run is held under,
+     * which is null for a schedule with no ledger.
+     */
+    private function admit(
+        RecurringTask $task,
+        TaskContext $context,
+        ?ExecutionAuthority &$authority,
+        bool $async,
+    ): bool {
+        $authority = null;
+        $name = $context->scheduleName;
+        $schedule = $this->generators[$name]->getSchedule();
+        $admission = $this->admissionOf($name);
+        $ownership = new ExecutionOwnership($schedule);
+        $skip = false;
+
+        try {
+            // Before the room: a task that does not overlap itself has decided this occurrence
+            // whether or not there is room for it, and giving it back instead would leave it
+            // due for the next tick to decide all over again.
+            if (Overlap::Skip === $schedule->overlapOf($task)) {
+                $skip = $this->hasRunningChild($context)
+                    || $admission->isTaskRunning($context->taskId, $context->triggeredAt);
+
+                if (!$skip && !$admission->isConclusive()) {
+                    // More is under way than was read, and the task may be among the rest. A
+                    // skip is written down for good, so it is not written on a guess.
+                    $this->logger->warning(
+                        'Schedule {schedule} has more under way than could be read, so task {task}'
+                        . ' is left due until it can be told whether it is running.',
+                        ['schedule' => $name, 'task' => $context->taskId],
+                    );
+                    $this->defer($context);
+
+                    return false;
+                }
+            }
+
+            if (!$skip && $async && !$admission->hasRoom($this->runningOf($name))) {
+                $this->logger->info(
+                    'Schedule {schedule} has no room for task {task}, which is left due.',
+                    ['schedule' => $name, 'task' => $context->taskId],
+                );
+                $this->defer($context);
+
+                return false;
+            }
+
+            $claim = $ownership->claim($context, $this->clock->now());
+
+            if (null !== $claim && !$claim->isAccepted()) {
+                $this->refused($context, $claim);
+
+                return false;
+            }
+
+            $authority = $claim?->record?->authority;
+
+            if ($skip) {
+                $this->logger->warning(
+                    'Task {id} of schedule {schedule} is still running, skipping this run.',
+                    ['id' => $context->taskId, 'schedule' => $name],
+                );
+                $this->settle($context, $authority, TaskStatus::Skipped);
+                $authority = null;
+
+                return false;
+            }
+
+            if (null !== $authority) {
+                if ($async) {
+                    $admission->claimed(ExecutionOwnership::identityOf($context));
+                } else {
+                    $ownership->notLaunched($context, $authority, $this->clock->now());
+                }
+            }
+        } catch (Throwable $error) {
+            // The occurrence was claimed in the checkpoint as the generator was drained, and
+            // nothing has been decided about it here, so it goes back rather than waiting for
+            // its window to run out.
+            $this->release($context);
+
+            throw $error;
+        }
+
+        $this->admitted($name);
+
+        return true;
+    }
+
+    /**
+     * Answers a claim the ledger refused.
+     */
+    private function refused(TaskContext $context, TransitionResult $claim): void
+    {
+        $outcome = $claim->record?->outcome;
+
+        if (TransitionStatus::AlreadyTerminal === $claim->status && null !== $outcome) {
+            // Finished, and the ledger says how: by another planner, or by this one in a tick
+            // that could not write the checkpoint afterwards. The work is not done again.
+            $this->logger->info(
+                'Task {task} of schedule {schedule} is already recorded as {outcome}, so it is not run again.',
+                ['task' => $context->taskId, 'schedule' => $context->scheduleName, 'outcome' => $outcome->value],
+            );
+            $this->resolve($context, ExecutionOwnership::statusOf($outcome));
+
+            return;
+        }
+
+        if (
+            TransitionStatus::AlreadyTerminal === $claim->status
+            || TransitionStatus::PhaseNotAllowed === $claim->status
+        ) {
+            // Another planner holds this occurrence. The ledger accounts for it from here, so
+            // the schedule moves past it.
+            $this->logger->info(
+                'Task {task} of schedule {schedule} is held elsewhere, so it is not started here.',
+                ['task' => $context->taskId, 'schedule' => $context->scheduleName],
+            );
+            $this->resolve($context, TaskStatus::Skipped);
+
+            return;
+        }
+
+        // The record is not where a claim can be made from, and nothing says who has it. It
+        // goes back rather than being written off.
+        $this->logger->warning(
+            'Task {task} of schedule {schedule} could not be claimed ({status}), so it is left due.',
+            ['task' => $context->taskId, 'schedule' => $context->scheduleName, 'status' => $claim->status->value],
+        );
+        $this->release($context);
+    }
+
+    /**
+     * Gives a run back because it cannot be decided now, and has the loop wait before it asks
+     * again.
+     */
+    private function defer(TaskContext $context): void
+    {
+        $this->backOff($context->scheduleName);
+        $this->release($context);
+    }
+
+    /**
+     * What this schedule may start, for the tick at hand.
+     */
+    private function admissionOf(string $scheduleName): Admission
+    {
+        if (isset($this->admissions[$scheduleName])) {
+            return $this->admissions[$scheduleName];
+        }
+
+        $running = [];
+
+        foreach ($this->children as [, $context]) {
+            if ($context->scheduleName === $scheduleName) {
+                $running[] = ExecutionOwnership::identityOf($context);
+            }
+        }
+
+        return $this->admissions[$scheduleName] = new Admission(
+            $this->generators[$scheduleName]->getSchedule(),
+            $running,
+            array_keys($this->released[$scheduleName] ?? []),
+        );
+    }
+
+    /**
+     * Forgets the executions given back that the ledger no longer shows as under way.
+     */
+    private function forgetCaughtUp(): void
+    {
+        foreach ($this->admissions as $name => $admission) {
+            foreach ($admission->caughtUp() as $key) {
+                unset($this->released[$name][$key]);
+            }
+        }
+    }
+
+    /**
+     * Notes that the ledger took the process of a run back, so that a read still showing it
+     * held is not what the runs behind it are decided on.
+     */
+    private function gaveBack(TaskContext $context): void
+    {
+        $name = $context->scheduleName;
+        $identity = ExecutionOwnership::identityOf($context);
+
+        ($this->admissions[$name] ?? null)?->released($identity);
+
+        if (null === $this->generators[$name]->getSchedule()->getLedgerQueries()) {
+            return;
+        }
+
+        $this->released[$name][$identity->key()] = true;
+
+        if (count($this->released[$name]) > self::RELEASED_KEPT) {
+            unset($this->released[$name][array_key_first($this->released[$name])]);
+        }
+    }
+
+    /**
+     * How many runs of one schedule this process has going.
+     */
+    private function runningOf(string $scheduleName): int
+    {
+        $running = 0;
+
+        foreach ($this->children as [, $context]) {
+            if ($context->scheduleName === $scheduleName) {
+                ++$running;
+            }
+        }
+
+        return $running;
+    }
+
+    /**
+     * Stops counting a run this tick claimed and then did not start, so the room it took is
+     * there for the runs behind it rather than for the tick after this one.
+     */
+    private function gaveUp(TaskContext $context): void
+    {
+        $admission = $this->admissions[$context->scheduleName] ?? null;
+        $admission?->gaveUp(ExecutionOwnership::identityOf($context));
+    }
+
+    /**
+     * Records what became of a run that held no process of its own, in the ledger and then with
+     * the schedule: one skipped, one made in the tick itself, one whose launch came to nothing.
+     *
+     * The schedule moves past the occurrence only once the ledger has an outcome for it. Where
+     * the ledger refuses the write, the record has been given to another attempt since, and an
+     * acknowledgement here would be of work the ledger still holds open: the run stays claimed
+     * in the checkpoint, and is answered from the ledger when it is next offered.
+     */
+    private function settle(TaskContext $context, ?ExecutionAuthority $authority, TaskStatus $status): void
+    {
+        if (null !== $authority) {
+            $schedule = $this->generators[$context->scheduleName]->getSchedule();
+            $written = (new ExecutionOwnership($schedule))->resolved($context, $authority, $status, $this->clock->now());
+
+            if (!ExecutionOwnership::settles($written)) {
+                $this->logger->warning(
+                    'The ledger refused what became of task {task} of schedule {schedule} ({status}),'
+                    . ' so the schedule does not move past it.',
+                    [
+                        'task' => $context->taskId,
+                        'schedule' => $context->scheduleName,
+                        'status' => $written?->status->value,
+                    ],
+                );
+
+                return;
+            }
+        }
+
+        $this->resolve($context, $status);
+    }
+
+    /**
+     * Ends a run this planner claimed for a worker and then started none for: the record says
+     * nothing was launched and what became of the run, and the room the claim took comes back
+     * with it, in this tick and in the ledger.
+     */
+    private function abandon(TaskContext $context, ?ExecutionAuthority $authority, TaskStatus $status): void
+    {
+        $this->notLaunched($context, $authority);
+        $this->gaveUp($context);
+        $this->settle($context, $authority, $status);
+    }
+
+    /**
+     * Records that nothing was started for a run this planner had claimed.
+     */
+    private function notLaunched(TaskContext $context, ?ExecutionAuthority $authority): void
+    {
+        if (null === $authority) {
+            return;
+        }
+
+        $schedule = $this->generators[$context->scheduleName]->getSchedule();
+        (new ExecutionOwnership($schedule))->notLaunched($context, $authority, $this->clock->now());
+    }
+
+    /**
+     * Records what the run came to in the ledger, and gives the process it held back.
+     */
+    private function finish(
+        TaskContext $context,
+        ?ExecutionAuthority $authority,
+        TaskStatus $status,
+        int $pid,
+        ?ProcessObservation $observation,
+    ): void {
+        if (null === $authority) {
+            return;
+        }
+
+        $schedule = $this->generators[$context->scheduleName]->getSchedule();
+        $release = (new ExecutionOwnership($schedule))
+            ->finished($context, $authority, $status, $pid, $observation, $this->clock->now());
+
+        if (null !== $release && $release->isAccepted()) {
+            $this->gaveBack($context);
+        }
     }
 
     /** Runs the task and reports what became of it, leaving the caller to record it. */
@@ -653,23 +1148,30 @@ final class Scheduler
      * the parent, so cancellation never pays for a fork; the post-run and failure events are
      * dispatched back in the parent when the child is reaped.
      */
-    private function forkTask(RecurringTask $task, TaskContext $context, ?Throwable &$failure): void
-    {
-        // One process per task at a time: a task that takes longer than its own interval
-        // would otherwise pile up a process per due time and never catch up.
-        if ($this->hasRunningChild($context)) {
-            $this->logger->warning(
-                'Task {id} of schedule {schedule} is still running, skipping this run.',
-                ['id' => $context->taskId, 'schedule' => $context->scheduleName],
-            );
+    private function forkTask(
+        RecurringTask $task,
+        TaskContext $context,
+        ?ExecutionAuthority $authority,
+        ?Throwable &$failure,
+    ): void {
+        try {
+            $proceed = $this->beforeRun($task, $context);
+        } catch (Throwable $error) {
+            // A listener failed with the run already claimed. No child was started, and a claim
+            // left standing would hold a slot for a worker that does not exist.
+            $failure = $this->firstFailure($failure, $error);
 
-            $this->resolve($context, TaskStatus::Skipped);
+            try {
+                $this->abandon($context, $authority, TaskStatus::Failed);
+            } catch (Throwable $error) {
+                $failure = $this->firstFailure($failure, $error);
+            }
 
             return;
         }
 
-        if (!$this->beforeRun($task, $context)) {
-            $this->resolve($context, TaskStatus::Cancelled);
+        if (!$proceed) {
+            $this->abandon($context, $authority, TaskStatus::Cancelled);
 
             return;
         }
@@ -689,6 +1191,15 @@ final class Scheduler
             self::unblockChildSignal($blocked);
 
             // Forking is refused (e.g. resource limits): run inline rather than drop the run.
+            // Said before the run rather than after it: no child exists, and the record would
+            // otherwise hold a slot for one for as long as the task takes here.
+            try {
+                $this->notLaunched($context, $authority);
+                $this->gaveUp($context);
+            } catch (Throwable $error) {
+                $failure = $this->firstFailure($failure, $error);
+            }
+
             try {
                 $status = $this->executeTask($task, $context);
             } catch (Throwable $error) {
@@ -697,7 +1208,7 @@ final class Scheduler
             }
 
             try {
-                $this->resolve($context, $status);
+                $this->settle($context, $authority, $status);
             } catch (Throwable $error) {
                 $failure = $this->firstFailure($failure, $error);
             }
@@ -706,6 +1217,17 @@ final class Scheduler
         }
 
         $this->children[$pid] = [$task, $context];
+
+        if (null !== $authority) {
+            $this->authorities[$pid] = $authority;
+
+            try {
+                (new ExecutionOwnership($this->generators[$context->scheduleName]->getSchedule()))
+                    ->launched($context, $authority, $pid, $this->clock->now());
+            } catch (Throwable $error) {
+                $failure = $this->firstFailure($failure, $error);
+            }
+        }
 
         try {
             $this->assignChildOwner($context, $pid);
@@ -775,6 +1297,7 @@ final class Scheduler
         // starts, and the inherited SIGTERM handler would swallow the stop request a shutdown
         // sends, leaving SIGKILL as the only way to end this process.
         $this->children = [];
+        $this->authorities = [];
         $this->terminating = false;
         self::restoreDefaultSignalHandlers();
 
@@ -849,9 +1372,26 @@ final class Scheduler
     {
         $schedule = $this->generators[$context->scheduleName]->getSchedule();
         $failure = null;
+        $authority = $this->authorities[$pid] ?? null;
+        unset($this->authorities[$pid]);
+
+        // A child of this schedule is gone, and with it may be the reason the schedule was
+        // left waiting for room: the loop asks again rather than sitting the wait out.
+        if (isset($this->retries[$context->scheduleName])) {
+            unset($this->retries[$context->scheduleName]);
+            $this->roomFreed = true;
+        }
+
+        // What was seen of the process, which is how a backlog read later says on what evidence
+        // the capacity it held was given back.
+        $observation = new ProcessObservation(
+            exitCode: self::exitCodeOf($status),
+            signal: self::signalOf($status),
+        );
 
         if (pcntl_wifexited($status) && 0 === pcntl_wexitstatus($status)) {
             try {
+                $this->finish($context, $authority, TaskStatus::Done, $pid, $observation);
                 $this->resolve($context, TaskStatus::Done, $pid);
             } catch (Throwable $error) {
                 $failure = $this->firstFailure($failure, $error);
@@ -875,6 +1415,7 @@ final class Scheduler
         }
 
         try {
+            $this->finish($context, $authority, TaskStatus::Failed, $pid, $observation);
             $this->resolve($context, TaskStatus::Failed, $pid);
         } catch (Throwable $error) {
             $failure = $error;
@@ -960,12 +1501,28 @@ final class Scheduler
             return $failure;
         }
 
+        $taskStatus = pcntl_wifexited($status) && 0 === pcntl_wexitstatus($status)
+            ? TaskStatus::Done
+            : TaskStatus::Failed;
+
         try {
-            $this->resolve(
+            // The process this run held is gone, and a shutdown is not a reason to leave the
+            // ledger holding it: the capacity it took comes back here as it would on any other
+            // collection of a child.
+            $authority = $this->authorities[$pid] ?? null;
+            unset($this->authorities[$pid]);
+
+            $this->finish(
                 $context,
-                pcntl_wifexited($status) && 0 === pcntl_wexitstatus($status) ? TaskStatus::Done : TaskStatus::Failed,
+                $authority,
+                $taskStatus,
                 $pid,
+                new ProcessObservation(
+                    exitCode: self::exitCodeOf($status),
+                    signal: self::signalOf($status),
+                ),
             );
+            $this->resolve($context, $taskStatus, $pid);
         } catch (Throwable $error) {
             return $this->firstFailure($failure, $error);
         }

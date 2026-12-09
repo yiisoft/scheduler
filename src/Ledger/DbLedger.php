@@ -341,6 +341,17 @@ final class DbLedger implements LedgerCommandInterface, LedgerQueryInterface
         ]);
     }
 
+    public function occupying(string $source, int $limit, ?ExecutionIdentity $after = null): array
+    {
+        // Open rows only, as above: a claim is never terminal and a process still held keeps
+        // its row open, so the index skips the finished history here too.
+        return $this->page($source, $limit, $after, [
+            'and',
+            ['unresolved' => true],
+            ['or', ['not', ['process_host' => null]], ['phase' => ExecutionPhase::Claimed->value]],
+        ]);
+    }
+
     private function createLedgerTable(): void
     {
         try {
