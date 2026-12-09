@@ -347,6 +347,53 @@ final class MissedRunsTest extends TestCase
         $this->assertSame(1, $ran, 'the run was not due yet when the task was found behind');
     }
 
+    /**
+     * @return iterable<string, array{string, int}>
+     */
+    public static function runsDueSinceAnInterruptedSkip(): iterable
+    {
+        yield 'one, which was not missed' => ['+1 minute', 1];
+        yield 'two, the first of which was missed' => ['+2 minutes', 0];
+    }
+
+    #[DataProvider('runsDueSinceAnInterruptedSkip')]
+    public function testRunsDueSinceAnInterruptedSkipAreToldApartFromTheOnesItLeft(string $later, int $made): void
+    {
+        $clock = new TestClock();
+        $cache = new InMemoryCache();
+        $ran = 0;
+
+        $skip = RecurringTask::cron('* * * * *', static function () use (&$ran): void {
+            ++$ran;
+        })->withId('skip')->withMissedRuns(MissedRuns::Skip);
+        $other = RecurringTask::cron('* * * * *', static function (): void {})->withId('other');
+
+        $schedule = (new Schedule())->stateful($cache)->task($skip, $other);
+
+        (new Scheduler([$schedule], new CallableTaskHandler(), $clock))->tick();
+        $clock->advance('+3 minutes');
+
+        // Three runs of the task are due. A process records two as skipped and ends at the
+        // second run of the other task, before it gets to the third.
+        $generator = new TaskGenerator($schedule, $clock);
+        $taken = 0;
+
+        foreach ($generator->getTasks() as $_) {
+            if (2 === ++$taken) {
+                break;
+            }
+        }
+
+        unset($generator);
+
+        // Another process finds the third run still due, and behind it the runs that have come
+        // due since the first one ended.
+        $clock->advance($later);
+        (new Scheduler([$schedule], new CallableTaskHandler(), $clock))->tick();
+
+        $this->assertSame($made, $ran);
+    }
+
     public function testAClaimedRunHandedOutAgainLeavesTheRunsSkippedAfterItSkipped(): void
     {
         $clock = new TestClock();

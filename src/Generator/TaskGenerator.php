@@ -76,6 +76,7 @@ final class TaskGenerator
                 // it: already admitted work, which belongs to recovery rather than to catch-up,
                 // so it is handed out whatever the answer was.
                 $yield = true;
+                $skippedAt = null;
                 $nextTime = $task->getTrigger()->getNextRunDate($time);
                 [$missedRuns, $limit] = $this->schedule->missedRunsOf($task);
 
@@ -85,11 +86,16 @@ final class TaskGenerator
                     $walked[$task->getId()] = ($walked[$task->getId()] ?? 0) + 1;
 
                     // $behind ends with the tick. One that ended partway through the missed
-                    // runs of a task leaves the rest to be found without the ones before them.
-                    if ($this->checkpoint->skippedSince($task->getId(), $time)) {
-                        $behind[$task->getId()] = true;
+                    // runs of a task leaves the rest to be found without the ones before them,
+                    // so a run already due at the moment of that tick is skipped on the record
+                    // it left. The runs that came due since are not judged by it: they are
+                    // missed, or not, among themselves.
+                    if (MissedRuns::Skip === $missedRuns) {
+                        $skippedAt = $this->checkpoint->skippedAt($task->getId());
                     }
                 }
+
+                $leftSkipped = null !== $skippedAt && $time <= $skippedAt;
 
                 if (null !== $nextTime) {
                     if ($nextTime <= $time) {
@@ -115,7 +121,7 @@ final class TaskGenerator
 
                     // A run of this task is due after this one, so this one was missed: the
                     // scheduler reached it only once the next had already come round.
-                    if ($advance && $nextTime <= $now) {
+                    if ($advance && !$leftSkipped && $nextTime <= $now) {
                         $behind[$task->getId()] = true;
                         $yield = MissedRuns::All === $missedRuns;
                     }
@@ -125,6 +131,13 @@ final class TaskGenerator
                 // catch up at all, so this one goes the way of the runs before it.
                 if ($yield && $advance && MissedRuns::Skip === $missedRuns && isset($behind[$task->getId()])) {
                     $yield = false;
+                }
+
+                if ($leftSkipped) {
+                    // Recorded at the moment it was already skipped by, not at this one: the
+                    // runs that came due in between would read as missed with it otherwise.
+                    $this->checkpoint->write($task->getId(), $time, TaskStatus::Skipped, at: $skippedAt);
+                    continue;
                 }
 
                 if (!$yield) {

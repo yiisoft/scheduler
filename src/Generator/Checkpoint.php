@@ -312,17 +312,17 @@ final class Checkpoint
     }
 
     /**
-     * Whether a run of the task due at the given time was already due at the tick that last
-     * skipped a run of it.
+     * The moment of the tick that skipped the run on record, for a task whose record is one.
      *
      * A tick that skips a run of a task and ends before it reaches the next one leaves nothing
-     * else to say that the task had fallen behind.
+     * else to say that the task had fallen behind: the runs already due at that moment were
+     * missed with the one on record.
      */
-    public function skippedSince(string $taskId, DateTimeImmutable $time): bool
+    public function skippedAt(string $taskId): ?DateTimeImmutable
     {
         [, $status, , $at] = $this->records[$taskId] ?? [null, null, null, null];
 
-        return TaskStatus::Skipped === $status && null !== $at && $time <= $at;
+        return TaskStatus::Skipped === $status ? $at : null;
     }
 
     /**
