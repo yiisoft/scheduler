@@ -18,7 +18,8 @@ use function gethostname;
 
 /**
  * The planner's side of an execution's record: taking the right to launch it, saying what was
- * launched, and giving the process back once there is nothing left of it.
+ * launched, saying what it came to, and giving the process back once there is nothing left of
+ * it.
  *
  * This is what makes the executions of a source visible to the admission of the next one, in
  * this planner and in any other reading the same ledger. A schedule without a ledger has
@@ -56,8 +57,8 @@ final class ExecutionOwnership
     }
 
     /**
-     * Records what became of a run that never held a process: one skipped because the task is
-     * already running, or one made in the tick itself.
+     * Records what became of a run: one skipped because the task is already running, one made
+     * in the tick itself, or one a worker made that has now been collected.
      *
      * Written under the authority the run was claimed with, so a record that has been given to
      * another attempt since refuses it. The ledger's answer is handed back for that reason: the
@@ -96,14 +97,22 @@ final class ExecutionOwnership
 
     /**
      * Records that a process was started for the run, and which one it is.
+     *
+     * @return TransitionResult|null The ledger's answer, null where there is no ledger. One
+     * that was accepted carries the process as the ledger wrote it down, with the attempt that
+     * launched it, and that description is the one {@see self::released()} is given.
      */
-    public function launched(TaskContext $context, ExecutionAuthority $authority, int $pid, DateTimeImmutable $at): void
-    {
-        $this->schedule->getLedger()?->recordLaunch(
+    public function launched(
+        TaskContext $context,
+        ExecutionAuthority $authority,
+        int $pid,
+        DateTimeImmutable $at,
+    ): ?TransitionResult {
+        return $this->schedule->getLedger()?->recordLaunch(
             self::identityOf($context),
             $authority,
             LaunchFact::Started,
-            self::processOf($pid),
+            new LaunchDescription(self::host(), $pid),
             $at,
         );
     }
@@ -111,10 +120,15 @@ final class ExecutionOwnership
     /**
      * Records that nothing was started for the run after all, so that the next pass does not
      * have to find out from a process that never existed.
+     *
+     * @return TransitionResult|null The ledger's answer, null where there is no ledger.
      */
-    public function notLaunched(TaskContext $context, ExecutionAuthority $authority, DateTimeImmutable $at): void
-    {
-        $this->schedule->getLedger()?->recordLaunch(
+    public function notLaunched(
+        TaskContext $context,
+        ExecutionAuthority $authority,
+        DateTimeImmutable $at,
+    ): ?TransitionResult {
+        return $this->schedule->getLedger()?->recordLaunch(
             self::identityOf($context),
             $authority,
             LaunchFact::ProvenNotStarted,
@@ -124,41 +138,32 @@ final class ExecutionOwnership
     }
 
     /**
-     * Records what the run came to and gives its process back, in that order: an outcome
-     * written after the process was released would be an outcome nobody was holding.
+     * Gives the process of a run back, which is what returns the capacity it occupied. That is
+     * why it waits for the process to be gone rather than for the planner to stop caring about
+     * it, and why it follows {@see self::resolved()}: an outcome written after the process was
+     * released would be an outcome nobody was holding.
      *
-     * Giving the process back is what returns the capacity it occupied, which is why it waits
-     * for the process to be gone rather than for the planner to stop caring about it.
+     * @param LaunchDescription $process The process as the ledger accepted it from
+     * {@see self::launched()} for this run. Not one read from the record since: a host and a
+     * pid that match do not make the process the record holds now the one this planner
+     * started.
      *
-     * @return TransitionResult|null What the ledger said to giving the process back, null where
-     * there is no ledger.
+     * @return TransitionResult|null The ledger's answer, null where there is no ledger.
      */
-    public function finished(
+    public function released(
         TaskContext $context,
         ExecutionAuthority $authority,
-        TaskStatus $status,
-        int $pid,
+        LaunchDescription $process,
         ?ProcessObservation $observation,
         DateTimeImmutable $at,
     ): ?TransitionResult {
-        $ledger = $this->schedule->getLedger();
-
-        if (null === $ledger) {
-            return null;
-        }
-
-        $identity = self::identityOf($context);
-        $held = $ledger->recordOutcome($identity, $authority, self::outcomeOf($status), $at)->record?->process;
-        $process = self::processOf($pid);
-
-        // Given up as the ledger described it, which is with the attempt that launched it:
-        // that is what a release has to name. Only where it is the process this planner
-        // collected; any other is not this planner's to give up, and the ledger refuses.
-        if (null !== $held && !$held->contradicts($process)) {
-            $process = $held;
-        }
-
-        return $ledger->releaseProcess($identity, $authority, $process, $observation, $at);
+        return $this->schedule->getLedger()?->releaseProcess(
+            self::identityOf($context),
+            $authority,
+            $process,
+            $observation,
+            $at,
+        );
     }
 
     /**
@@ -198,14 +203,6 @@ final class ExecutionOwnership
             TaskStatus::Cancelled => ExecutionOutcome::Cancelled,
             default => ExecutionOutcome::Failed,
         };
-    }
-
-    /**
-     * The process as the record describes it: the release names the one the launch recorded.
-     */
-    private static function processOf(int $pid): LaunchDescription
-    {
-        return new LaunchDescription(self::host(), $pid);
     }
 
     private static function host(): string

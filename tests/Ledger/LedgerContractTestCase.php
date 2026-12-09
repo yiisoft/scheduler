@@ -451,6 +451,31 @@ abstract class LedgerContractTestCase extends TestCase
         $this->assertSame(4242, $ledger->find($identity)?->process?->pid);
     }
 
+    public function testAnotherAttemptIsNotClaimedWhileTheOneBeforeHoldsItsProcess(): void
+    {
+        $ledger = $this->ledger();
+        $identity = $this->identity();
+
+        $record = $ledger->admit($identity, 'rev-1', $this->at(), $this->at('+1 hour'));
+        $ledger->claim($identity, $record->authority, $this->at());
+        $ledger->recordLaunch($identity, $record->authority, LaunchFact::Started, $this->process(), $this->at());
+
+        $second = $ledger->reauthorize($identity, $record->authority, $this->at('+1 minute'))->record?->authority;
+
+        $this->assertNotNull($second);
+
+        $held = $ledger->claim($identity, $second, $this->at('+1 minute'));
+
+        $this->assertSame(TransitionStatus::PhaseNotAllowed, $held->status);
+        $this->assertSame(ExecutionPhase::Admitted, $held->record?->phase, 'which is how it is told from a claim taken');
+        $this->assertTrue($held->record->holdsProcess());
+        $this->assertNull($ledger->find($identity)?->claimedAt);
+
+        $ledger->releaseProcess($identity, $second, $this->process(), new ProcessObservation(null, 9), $this->at('+2 minutes'));
+
+        $this->assertTrue($ledger->claim($identity, $second, $this->at('+2 minutes'))->isAccepted());
+    }
+
     public function testAnotherAttemptKeepsTheProcessTheOneBeforeStarted(): void
     {
         $ledger = $this->ledger();

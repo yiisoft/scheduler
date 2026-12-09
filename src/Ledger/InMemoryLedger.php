@@ -83,8 +83,11 @@ final class InMemoryLedger implements LedgerCommandInterface, LedgerQueryInterfa
             $authority,
             true,
             // Claimed once. Both planners that admitted this occurrence hold the authority
-            // admission handed out, so the phase is what tells them apart.
-            static fn(ExecutionRecord $record): bool => ExecutionPhase::Admitted === $record->phase,
+            // admission handed out, so the phase is what tells them apart. Not while the record
+            // holds the process of the attempt before: the launch this claim is for would be
+            // refused its receipt, and by then its worker would be running.
+            static fn(ExecutionRecord $record): bool => ExecutionPhase::Admitted === $record->phase
+                && !$record->holdsProcess(),
             static fn(ExecutionRecord $record): ExecutionRecord => self::with(
                 $record,
                 phase: ExecutionPhase::Claimed,

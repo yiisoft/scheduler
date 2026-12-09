@@ -6,6 +6,7 @@ namespace Yiisoft\Scheduler\Tests;
 
 use DateTimeImmutable;
 use PHPUnit\Framework\Attributes\RequiresPhpExtension;
+use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use PHPUnit\Framework\TestCase;
 use Psr\Clock\ClockInterface;
 use Psr\Log\AbstractLogger;
@@ -26,6 +27,7 @@ use Yiisoft\Scheduler\RecurringTask;
 use Yiisoft\Scheduler\Schedule;
 use Yiisoft\Scheduler\Scheduler;
 use Yiisoft\Scheduler\Tests\Support\InMemoryCache;
+use Yiisoft\Scheduler\Tests\Support\InterceptedLedger;
 use Yiisoft\Scheduler\Tests\Support\StaleLedgerQueries;
 use Yiisoft\Scheduler\Tests\Support\TestClock;
 use Yiisoft\Scheduler\Tests\Support\WriteOnlyLedger;
@@ -427,6 +429,229 @@ final class AdmissionTest extends TestCase
     }
 
     #[RequiresPhpExtension('pcntl')]
+    #[RunInSeparateProcess]
+    public function testAForkThatFailsRunsTheTaskHereOnceTheLedgerHasThatDown(): void
+    {
+        require_once __DIR__ . '/Support/refuse-fork.php';
+
+        $ledger = new InMemoryLedger();
+        $clock = new TestClock();
+        $ran = 0;
+        $task = RecurringTask::cron('* * * * *', static function () use (&$ran): void {
+            ++$ran;
+        })->withId('report');
+
+        $scheduler = $this->scheduler(new InMemoryCache(), $ledger, $clock, [$task], capacity: 1);
+        $scheduler->tick();
+        $clock->advance('+1 minute');
+        $due = new ExecutionIdentity('default', 'report', $clock->now());
+
+        $scheduler->tick(true);
+
+        $record = $ledger->find($due);
+
+        $this->assertSame(1, $ran);
+        $this->assertSame(LaunchFact::ProvenNotStarted, $record?->launch);
+        $this->assertSame(ExecutionOutcome::Done, $record->outcome);
+        $this->assertSame([], $ledger->occupying('default', 10));
+    }
+
+    #[RequiresPhpExtension('pcntl')]
+    #[RunInSeparateProcess]
+    public function testAForkThatFailsDoesNotRunATaskTheLedgerHasGivenToAnotherAttempt(): void
+    {
+        require_once __DIR__ . '/Support/refuse-fork.php';
+
+        $ledger = new InMemoryLedger();
+        $clock = new TestClock();
+        $logger = $this->warnings();
+        $ran = 0;
+        $task = RecurringTask::cron('* * * * *', static function () use (&$ran): void {
+            ++$ran;
+        })->withId('report');
+        $schedule = (new Schedule())
+            ->stateful(new InMemoryCache())
+            ->ledger($ledger)
+            ->task($task)
+            // Recovery gives the execution to another attempt between the claim and the fork.
+            ->before(static function () use ($ledger, $clock): void {
+                $identity = new ExecutionIdentity('default', 'report', $clock->now());
+                $ledger->reauthorize($identity, ExecutionAuthority::forAttempt($identity, 1), $clock->now());
+            });
+
+        $scheduler = new Scheduler([$schedule], new CallableTaskHandler(), $clock, null, $logger);
+        $scheduler->tick();
+        $clock->advance('+1 minute');
+        $due = new ExecutionIdentity('default', 'report', $clock->now());
+
+        $scheduler->tick(true);
+
+        $record = $ledger->find($due);
+
+        $this->assertSame(0, $ran, 'the run is the other attempt\'s to make');
+        $this->assertSame(2, $record?->attempt);
+        $this->assertSame(LaunchFact::None, $record->launch);
+        $this->assertNull($record->outcome);
+        $this->assertCount(1, $logger->warnings);
+        $this->assertStringContainsString('The ledger refused that nothing was started for task', $logger->warnings[0]);
+    }
+
+    #[RequiresPhpExtension('pcntl')]
+    #[RunInSeparateProcess]
+    public function testAForkThatFailsDoesNotRunATaskTheLedgerCouldNotBeToldAbout(): void
+    {
+        require_once __DIR__ . '/Support/refuse-fork.php';
+
+        $ledger = new InterceptedLedger();
+        $clock = new TestClock();
+        $ran = 0;
+        $task = RecurringTask::cron('* * * * *', static function () use (&$ran): void {
+            ++$ran;
+        })->withId('report');
+        $schedule = (new Schedule())->stateful(new InMemoryCache())->ledger($ledger)->task($task);
+
+        $scheduler = new Scheduler([$schedule], new CallableTaskHandler(), $clock);
+        $scheduler->tick();
+        $clock->advance('+1 minute');
+        $due = new ExecutionIdentity('default', 'report', $clock->now());
+        $ledger->launchFailure = new RuntimeException('The ledger could not be written to.');
+
+        try {
+            $scheduler->tick(true);
+            $this->fail('A launch that could not be written down is the tick\'s to report.');
+        } catch (RuntimeException $error) {
+            $this->assertSame('The ledger could not be written to.', $error->getMessage());
+        }
+
+        $this->assertSame(0, $ran);
+        $this->assertNull($ledger->find($due)?->outcome);
+    }
+
+    #[RequiresPhpExtension('pcntl')]
+    public function testAWorkersOutcomeTheLedgerRefusesIsNotAcknowledged(): void
+    {
+        $ledger = new InMemoryLedger();
+        $clock = new TestClock();
+        $logger = $this->warnings();
+        $task = RecurringTask::cron('* * * * *', static fn() => null)->withId('report');
+        $schedule = (new Schedule())->stateful(new InMemoryCache())->ledger($ledger)->task($task);
+
+        $scheduler = new Scheduler([$schedule], new CallableTaskHandler(), $clock, null, $logger);
+        $scheduler->tick();
+        $clock->advance('+1 minute');
+        $due = new ExecutionIdentity('default', 'report', $clock->now());
+        $scheduler->tick(true);
+
+        // Recovery gives the execution to another attempt while the worker is at it.
+        $ledger->reauthorize($due, ExecutionAuthority::forAttempt($due, 1), $clock->now());
+        $this->reap($scheduler);
+
+        $record = $ledger->find($due);
+
+        $this->assertNotNull($record);
+        $this->assertNull($record->outcome, 'the attempt that was replaced does not write over its replacement');
+        $this->assertSame(2, $record->attempt);
+        $this->assertTrue($record->holdsProcess(), 'and its process is the new attempt\'s to give up');
+        $this->assertCount(1, $logger->warnings);
+        $this->assertStringContainsString('The ledger refused what became of task', $logger->warnings[0]);
+    }
+
+    #[RequiresPhpExtension('pcntl')]
+    public function testAnAttemptIsNotStartedWhileTheOneBeforeHoldsItsProcess(): void
+    {
+        $ledger = new InMemoryLedger();
+        $clock = new TestClock();
+        $logger = $this->warnings();
+        $task = RecurringTask::cron('* * * * *', static fn() => null)->withId('report');
+        $schedule = (new Schedule())->stateful(new InMemoryCache())->ledger($ledger)->task($task);
+
+        $scheduler = new Scheduler([$schedule], new CallableTaskHandler(), $clock, null, $logger);
+        $scheduler->tick();
+        $clock->advance('+1 minute');
+
+        // Started by a planner that is gone, and given to another attempt by recovery, which
+        // has not yet seen the worker off.
+        $due = $this->hold($ledger, 'report', $clock->now());
+        $ledger->reauthorize($due, ExecutionAuthority::forAttempt($due, 1), $clock->now());
+
+        $scheduler->tick(true);
+
+        $record = $ledger->find($due);
+
+        $this->assertFalse($scheduler->hasRunningChildren());
+        $this->assertSame(ExecutionPhase::Admitted, $record?->phase);
+        $this->assertNull($record->claimedAt);
+        $this->assertSame(4242, $record->process?->pid);
+        $this->assertCount(1, $logger->warnings);
+        $this->assertStringContainsString('still holds the process of an earlier attempt', $logger->warnings[0]);
+
+        $ledger->releaseProcess(
+            $due,
+            ExecutionAuthority::forAttempt($due, 2),
+            new LaunchDescription('elsewhere', 4242, attempt: 1),
+            null,
+            $clock->now(),
+        );
+
+        $scheduler->tick(true);
+
+        $record = $ledger->find($due);
+
+        $this->assertSame(LaunchFact::Started, $record?->launch, 'the run left due is made once the process is given up');
+        $this->assertSame(2, $record->process?->attempt);
+        $this->reap($scheduler);
+    }
+
+    #[RequiresPhpExtension('pcntl')]
+    public function testAChildGivesBackTheLaunchTheLedgerAcceptedForIt(): void
+    {
+        $ledger = new InterceptedLedger();
+        $clock = new TestClock();
+        $task = RecurringTask::cron('* * * * *', static fn() => null)->withId('report');
+        $schedule = (new Schedule())->stateful(new InMemoryCache())->ledger($ledger)->task($task);
+
+        $scheduler = new Scheduler([$schedule], new CallableTaskHandler(), $clock);
+        $scheduler->tick();
+        $clock->advance('+1 minute');
+        $scheduler->tick(true);
+        $this->reap($scheduler);
+
+        $this->assertCount(1, $ledger->launches);
+        $this->assertCount(1, $ledger->releases);
+        $this->assertSame($ledger->launches[0]->record?->process, $ledger->releases[0]);
+        $this->assertSame(1, $ledger->releases[0]->attempt);
+        $this->assertSame([], $ledger->holdingProcess('default', 10));
+    }
+
+    #[RequiresPhpExtension('pcntl')]
+    public function testAChildWhoseLaunchTheLedgerDidNotTakeGivesNothingBack(): void
+    {
+        $ledger = new InterceptedLedger();
+        $clock = new TestClock();
+        $task = RecurringTask::cron('* * * * *', static fn() => null)->withId('report');
+        $schedule = (new Schedule())->stateful(new InMemoryCache())->ledger($ledger)->task($task);
+
+        $scheduler = new Scheduler([$schedule], new CallableTaskHandler(), $clock);
+        $scheduler->tick();
+        $clock->advance('+1 minute');
+        $due = new ExecutionIdentity('default', 'report', $clock->now());
+        $ledger->launchFailure = new RuntimeException('The ledger could not be written to.');
+
+        try {
+            $scheduler->tick(true);
+            $this->fail('A launch that could not be written down is the tick\'s to report.');
+        } catch (RuntimeException $error) {
+            $this->assertSame('The ledger could not be written to.', $error->getMessage());
+        }
+
+        $ledger->launchFailure = null;
+        $this->reap($scheduler);
+
+        $this->assertSame([], $ledger->releases, 'no process is named that the ledger never accepted');
+        $this->assertSame(ExecutionOutcome::Done, $ledger->find($due)?->outcome);
+    }
+
+    #[RequiresPhpExtension('pcntl')]
     public function testAChildStillRunningCountsWhateverALaggingReadSays(): void
     {
         $ledger = new InMemoryLedger();
@@ -568,6 +793,26 @@ final class AdmissionTest extends TestCase
         }
 
         return new Scheduler([$schedule], new CallableTaskHandler(), $clock);
+    }
+
+    /**
+     * A logger that keeps the warnings it was given.
+     *
+     * @return AbstractLogger&object{warnings: list<string>}
+     */
+    private function warnings(): AbstractLogger
+    {
+        return new class extends AbstractLogger {
+            /** @var list<string> */
+            public array $warnings = [];
+
+            public function log($level, string|Stringable $message, array $context = []): void
+            {
+                if (LogLevel::WARNING === $level) {
+                    $this->warnings[] = (string) $message;
+                }
+            }
+        };
     }
 
     private function reap(Scheduler $scheduler): void

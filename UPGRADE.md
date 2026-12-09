@@ -9,7 +9,10 @@ application when you upgrade the package from one version to another.
   rather than only from the child processes this planner started. A task whose earlier run is
   still held by another planner, or by this one before it was restarted, is skipped instead of
   being started a second time. Give the task `withOverlap(Overlap::Allow)` to keep the older
-  behaviour for it.
+  behaviour for it. Between planners running at the same time this is best effort, and so is
+  the capacity of a schedule: two planners reading the ledger at the same moment may each start
+  a different occurrence of the task. See
+  [Overlapping runs and the room to run them](README.md#overlapping-runs-and-the-room-to-run-them).
 
 - `Schedule::lock()` takes a `Yiisoft\Scheduler\Lock\LockInterface` rather than a
   `Yiisoft\Mutex\MutexInterface`, so a schedule can be locked without installing yiisoft/mutex.
