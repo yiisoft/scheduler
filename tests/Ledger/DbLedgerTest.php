@@ -8,6 +8,7 @@ use PHPUnit\Framework\Attributes\RequiresPhpExtension;
 use Yiisoft\Db\Sqlite\Connection;
 use Yiisoft\Db\Sqlite\Driver;
 use Yiisoft\Scheduler\Exception\LogicException;
+use Yiisoft\Scheduler\Exception\RuntimeException;
 use Yiisoft\Scheduler\Ledger\DbLedger;
 use Yiisoft\Scheduler\Ledger\ExecutionAuthority;
 use Yiisoft\Scheduler\Ledger\ExecutionIdentity;
@@ -357,10 +358,35 @@ final class DbLedgerTest extends LedgerContractTestCase
         $this->assertSame($before, $row());
 
         $ledger->recordOutcome($identity, $record->authority, ExecutionOutcome::Done, $this->at());
+        $terminal = $row();
+        $this->assertNotSame($before, $terminal, 'an accepted one does change it');
 
+        // And refused for the outcome it already has.
         $this->assertSame(TransitionStatus::AlreadyTerminal, $ledger->claim($identity, $record->authority, $this->at())->status);
-        $this->assertNotSame($before, $after = $row(), 'an accepted one does change it');
-        $this->assertSame($after, $row());
+        $this->assertSame($terminal, $row());
+    }
+
+    public function testAChangeThatCannotBeReadBackIsNotKept(): void
+    {
+        $ledger = $this->ledger();
+        $identity = $this->identity();
+        $record = $ledger->admit($identity, 'rev-1', $this->at(), $this->at('+1 hour'));
+
+        $row = fn(): ?array => $this->connection()
+            ->createCommand('SELECT * FROM scheduler_execution')
+            ->queryOne();
+        $before = $row();
+
+        // A year of five digits is written as one and read as four.
+        try {
+            $ledger->claim($identity, $record->authority, $this->at()->setDate(10000, 1, 1));
+            $this->fail('A date the ledger cannot read back was accepted.');
+        } catch (RuntimeException $error) {
+            $this->assertStringContainsString('where a date was written', $error->getMessage());
+        }
+
+        $this->assertSame($before, $row());
+        $this->assertSame(TransitionStatus::Accepted, $ledger->claim($identity, $record->authority, $this->at())->status);
     }
 
     #[RequiresPhpExtension('pcntl')]
