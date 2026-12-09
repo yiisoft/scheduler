@@ -151,6 +151,9 @@ final class Checkpoint
     /**
      * Writes the record of a task. Claiming, resolving and giving back all come through here, and
      * each is the one writer of that record, so none has to guard against the others.
+     *
+     * @param DateTimeImmutable|null $at The moment a run was claimed, or the moment of the tick
+     *                                   that skipped it. No other outcome keeps one.
      */
     public function write(
         string $taskId,
@@ -161,13 +164,17 @@ final class Checkpoint
     ): void {
         $claimed = TaskStatus::Claimed === $status;
         $owner = $claimed ? $owner ?? self::owner() : null;
-        $at = $claimed ? $at ?? $time : null;
+        $at = match (true) {
+            $claimed => $at ?? $time,
+            TaskStatus::Skipped === $status => $at,
+            default => null,
+        };
         $runKey = self::runKey($time);
 
         $previous = $this->records[$taskId] ?? null;
         $claims = $previous[4] ?? [];
 
-        if ($claimed && null !== $owner) {
+        if ($claimed) {
             $claims[$runKey] = [$owner, $at];
             ksort($claims);
         } elseif (TaskStatus::Released === $status) {
@@ -178,8 +185,9 @@ final class Checkpoint
         }
 
         // Resolving an earlier run of a catch-up must not move the task's position behind a
-        // later run that has already been recorded.
-        if (null !== $previous && $previous[0] > $time && !$claimed) {
+        // later run that has already been recorded, and neither must claiming one again: the
+        // claim is kept with the others, and the record stays that of the later run.
+        if (null !== $previous && $previous[0] > $time) {
             $time = $previous[0];
 
             if (isset($claims[self::runKey($time)])) {
@@ -301,6 +309,20 @@ final class Checkpoint
         }
 
         $this->writePosition($now);
+    }
+
+    /**
+     * The moment of the tick that skipped the run on record, for a task whose record is one.
+     *
+     * A tick that skips a run of a task and ends before it reaches the next one leaves nothing
+     * else to say that the task had fallen behind: the runs already due at that moment were
+     * missed with the one on record.
+     */
+    public function skippedAt(string $taskId): ?DateTimeImmutable
+    {
+        [, $status, , $at] = $this->records[$taskId] ?? [null, null, null, null];
+
+        return TaskStatus::Skipped === $status ? $at : null;
     }
 
     /**
