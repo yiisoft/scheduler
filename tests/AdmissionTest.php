@@ -718,12 +718,23 @@ final class AdmissionTest extends TestCase
     {
         $ledger = new InMemoryLedger();
         // The time of day, moved by hand: the loop sleeps for as long as its clock says it has.
+        // It runs at the pace of the real one from ten seconds into a minute, so that the test
+        // never has a second run fall due because the minute turned while it was waiting.
         $clock = new class implements ClockInterface {
             public int $ahead = 0;
+            private readonly float $since;
+
+            public function __construct()
+            {
+                $this->since = microtime(true);
+            }
 
             public function now(): DateTimeImmutable
             {
-                return (new DateTimeImmutable())->modify(sprintf('+%d seconds', $this->ahead));
+                $elapsed = (int) round((microtime(true) - $this->since) * 1_000_000);
+
+                return (new DateTimeImmutable('2026-01-01 00:00:10+00:00'))
+                    ->modify(sprintf('+%d seconds +%d microseconds', $this->ahead, $elapsed));
             }
         };
         /** @var Scheduler|null $scheduler */
