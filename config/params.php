@@ -20,7 +20,8 @@ return [
         'tasks' => [],
         // e.g. ['/usr/bin/php', '/app/yii', 'schedule:worker']; null runs tasks one after another.
         'workerCommand' => null,
-        // e.g. a release tag or a commit; null works the revision out from the tasks.
+        // e.g. a release tag or a commit; null works the revision out from the tasks, and runs
+        // tasks one after another.
         'revision' => null,
     ],
 ];

@@ -273,8 +273,8 @@ worker then checks, in this order, before it runs anything:
 1. the envelope's shape and size, before anything of the application is built;
 2. the ledger: the attempt is the current one, its launch is recorded as started, and the
    process it was recorded for is this one;
-3. the schedule it loads reads the same as the one the run was admitted under. A worker that
-   loaded a changed configuration does not run the task under it.
+3. the schedule it loads has a named revision, and it is the one the run was admitted under.
+   A worker that loaded another deployment's configuration does not run the task under it.
 
 The process the daemon starts has to be the worker itself. A wrapper that forks PHP rather than
 `exec`s it, such as a shell script without `exec`, `sudo` or `timeout`, runs the
@@ -300,11 +300,15 @@ was admitted under, and that has to mean the deployed code. Name the deployment 
 `$schedule->revision()`, in the daemon and in the worker alike. A revision left to be worked
 out from the tasks does not change with the code behind a command name or a closure, so a
 worker of a new deployment would run what an older one admitted: a schedule without a named
-revision has its tasks run one after another in the daemon instead, with a warning. See
+revision has its tasks run one after another in the daemon instead, with a warning. The worker
+checks it as well: one that loads a schedule without a named revision refuses the run, and so
+does one that loads another revision than the run was admitted under. The daemon does not start
+a worker for a run admitted under another revision than its schedule is at; it reports the run
+as a failure and leaves its record open for recovery. See
 [the execution ledger](#the-execution-ledger).
 
 A task that runs in the daemon itself, because the tick was not concurrent or the schedule has
-no ledger a worker can read, is still recorded in the ledger where there is one: the occurrence
+no ledger a worker can read or no named revision, is still recorded in the ledger where there is one: the occurrence
 is claimed, said to have launched no worker, and given its outcome, so nothing is left open for
 recovery and work the ledger already has an outcome for is not done a second time.
 
@@ -343,7 +347,8 @@ $worker = new Worker(new DbLedger($connection), new SystemClock(), $logger);
 
 exit($worker->run(
     $envelope,
-    static fn(string $name): ?Schedule => buildSchedule($name),
+    // At the revision the daemon's schedule is at; a worker refuses a schedule without one.
+    static fn(string $name): ?Schedule => buildSchedule($name)?->revision($releaseTag),
     static fn(): TaskHandlerInterface => buildHandler(),
 ));
 ```

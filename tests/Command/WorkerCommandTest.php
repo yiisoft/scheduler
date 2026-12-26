@@ -34,6 +34,7 @@ final class WorkerCommandTest extends TestCase
         $ledger = new InMemoryLedger();
         $clock = new TestClock();
         $schedule = (new Schedule())
+            ->revision('release-41')
             ->ledger($ledger)
             ->task(RecurringTask::cron('* * * * *', static function () use (&$ran): void {
                 ++$ran;
@@ -97,7 +98,9 @@ final class WorkerCommandTest extends TestCase
     {
         $built = [];
         $ledger = new InMemoryLedger();
-        $schedule = (new Schedule())->task(RecurringTask::cron('* * * * *', static fn() => null)->withId('report'));
+        $schedule = (new Schedule())
+            ->revision('release-41')
+            ->task(RecurringTask::cron('* * * * *', static fn() => null)->withId('report'));
         $identity = new ExecutionIdentity('default', 'report', new DateTimeImmutable('2026-01-01 00:01:00+00:00'));
         // Admitted and never launched, which is not a run a worker is let to make.
         $record = $ledger->admit($identity, $schedule->getRevision(), new DateTimeImmutable(), new DateTimeImmutable('+1 hour'));
@@ -125,7 +128,9 @@ final class WorkerCommandTest extends TestCase
 
     public function testAnApplicationWithoutALedgerHasNothingForAWorkerToRun(): void
     {
-        $schedule = (new Schedule())->task(RecurringTask::cron('* * * * *', static fn() => null)->withId('report'));
+        $schedule = (new Schedule())
+            ->revision('release-41')
+            ->task(RecurringTask::cron('* * * * *', static fn() => null)->withId('report'));
         $record = (new InMemoryLedger())->admit(
             new ExecutionIdentity('default', 'report', new DateTimeImmutable('2026-01-01 00:01:00+00:00')),
             $schedule->getRevision(),

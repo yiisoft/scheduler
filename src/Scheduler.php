@@ -786,6 +786,18 @@ final class Scheduler
         }
 
         try {
+            // A worker of this deployment loads the schedule at this revision and refuses a run
+            // admitted under another, so none is started for it. Treated as a launch that never
+            // began, which leaves the record what a refusing worker would: without an outcome.
+            if ($execution->sourceRevision !== $generator->getSchedule()->getRevision()) {
+                throw new WorkerLaunchException(sprintf(
+                    'No worker is started: the run was admitted under revision "%s" and the schedule is at "%s",'
+                    . ' so a worker would refuse it.',
+                    $execution->sourceRevision,
+                    $generator->getSchedule()->getRevision(),
+                ));
+            }
+
             $handle = ($this->workers ?? throw new WorkerLaunchException('No worker launcher is configured.'))->launch();
         } catch (WorkerLaunchException $error) {
             try {
@@ -1119,7 +1131,8 @@ final class Scheduler
                 . ' that starts PHP through a wrapper that forks rather than execs, such as a shell script'
                 . ' without exec, runs the worker in a process other than the one launched, and is refused'
                 . ' for every run.',
-            Worker::EXIT_CONFIGURATION_CHANGED => ' The configuration it loaded is not the revision its run was admitted under.',
+            Worker::EXIT_CONFIGURATION_CHANGED => ' The configuration it loaded is not the revision its run was'
+                . ' admitted under, or has no revision named with Schedule::revision().',
             default => '',
         };
 

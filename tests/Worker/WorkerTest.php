@@ -19,6 +19,7 @@ use Yiisoft\Scheduler\RecurringTask;
 use Yiisoft\Scheduler\Schedule;
 use Yiisoft\Scheduler\TaskContext;
 use Yiisoft\Scheduler\Tests\Support\TestClock;
+use Yiisoft\Scheduler\Tests\Support\TestLogger;
 use Yiisoft\Scheduler\Worker\ProcessDescriber;
 use Yiisoft\Scheduler\Worker\Worker;
 use Yiisoft\Scheduler\Worker\WorkerEnvelope;
@@ -120,7 +121,7 @@ final class WorkerTest extends TestCase
     public function testExecutionLaunchedInAnotherProcessIsRefused(): void
     {
         $own = ProcessDescriber::describe((int) getmypid());
-        $record = $this->launched(new LaunchDescription($own->host, (int) getmypid() + 1));
+        $record = $this->launched(process: new LaunchDescription($own->host, (int) getmypid() + 1));
 
         $this->assertSame(Worker::EXIT_REJECTED, $this->work(WorkerEnvelope::forRecord($record)));
         $this->assertNothingBuilt();
@@ -153,9 +154,7 @@ final class WorkerTest extends TestCase
 
         $exit = (new Worker($this->ledger, $this->clock))->run(
             WorkerEnvelope::forRecord($record),
-            fn(): Schedule => $this->schedule()->task(
-                RecurringTask::cron('0 0 1 1 *', static fn() => null)->withId('added'),
-            ),
+            fn(): Schedule => $this->schedule()->revision('release-42'),
             fn(): TaskHandlerInterface => $this->handler(),
         );
 
@@ -164,6 +163,38 @@ final class WorkerTest extends TestCase
         $this->assertSame([], $this->ran);
         // Left for recovery, which may still run it under the revision that admitted it.
         $this->assertNull($this->ledger->find($record->identity)?->outcome);
+    }
+
+    public function testScheduleWithoutANamedRevisionRunsNothing(): void
+    {
+        // Admitted by a planner that named no revision either, so the two read the same: the
+        // revision worked out from the tasks, which another deployment of them would also have.
+        $admitted = $this->ledger->admit(
+            new ExecutionIdentity('default', 'report', new DateTimeImmutable('2026-01-01 00:01:00+00:00')),
+            $this->unnamed()->getRevision(),
+            $this->clock->now(),
+            $this->clock->now()->modify('+1 hour'),
+        );
+        $record = $this->launched($admitted);
+        $logger = new TestLogger();
+
+        $exit = (new Worker($this->ledger, $this->clock, $logger))->run(
+            WorkerEnvelope::forRecord($record),
+            fn(): Schedule => $this->unnamed(),
+            fn(): TaskHandlerInterface => $this->handler(),
+        );
+
+        $this->assertSame(Worker::EXIT_CONFIGURATION_CHANGED, $exit);
+        $this->assertSame(0, $this->handlersBuilt);
+        $this->assertSame([], $this->ran);
+        $this->assertCount(1, $logger->warnings);
+        $this->assertStringContainsString('no revision named with Schedule::revision()', $logger->warnings[0]);
+
+        $after = $this->ledger->find($record->identity);
+
+        $this->assertNotNull($after);
+        $this->assertNull($after->outcome);
+        $this->assertNull($after->startedAt, 'refused before the start of the work was recorded');
     }
 
     public function testScheduleThatIsNotThereRunsNothing(): void
@@ -202,6 +233,12 @@ final class WorkerTest extends TestCase
 
     private function schedule(): Schedule
     {
+        return $this->unnamed()->revision('release-41');
+    }
+
+    /** The schedule as an application that named no revision would build it. */
+    private function unnamed(): Schedule
+    {
         return (new Schedule())->task(
             RecurringTask::cron('* * * * *', function (TaskContext $context): void {
                 $this->ran[] = $context;
@@ -226,9 +263,9 @@ final class WorkerTest extends TestCase
         );
     }
 
-    private function launched(?LaunchDescription $process = null): ExecutionRecord
+    private function launched(?ExecutionRecord $record = null, ?LaunchDescription $process = null): ExecutionRecord
     {
-        $record = $this->admitted();
+        $record ??= $this->admitted();
         $this->ledger->claim($record->identity, $record->authority, $this->clock->now());
         $result = $this->ledger->recordLaunch(
             $record->identity,

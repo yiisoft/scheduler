@@ -6,14 +6,16 @@ application when you upgrade the package from one version to another.
 ## 1.0.0
 
 - `schedule:work` no longer forks a process per due task, and `ext-pcntl` alone no longer makes
-  it run tasks in parallel. It starts a fresh worker process instead, which needs a ledger on the
-  schedule, a revision named with `Schedule::revision()` and a worker command: in the Yii
-  configuration, a `LedgerCommandInterface` registered in the container, and `revision` and
-  `workerCommand` in the `yiisoft/scheduler` params, the latter e.g.
-  `['/usr/bin/php', '/app/yii', 'schedule:worker']`; without one, `Scheduler` takes a
-  `WorkerLauncher` as its sixth argument. Without any of them, due tasks run one after another
-  and a warning is logged once. A task that relied on sharing the daemon's memory or connections
-  has to build what it needs itself.
+  it run tasks in parallel. It starts a fresh worker process instead, which needs three things:
+  a ledger on the schedule, a revision named with `Schedule::revision()` and a worker command.
+  With the Yii configuration, those are a `LedgerCommandInterface` registered in the container,
+  and `revision` and `workerCommand` in the `yiisoft/scheduler` params, the latter e.g.
+  `['/usr/bin/php', '/app/yii', 'schedule:worker']`. An application that builds the `Scheduler`
+  itself calls `Schedule::ledger()` and `Schedule::revision()` and passes a `WorkerLauncher` as
+  the sixth argument. Where any one of the three is missing, due tasks run one after another
+  and a warning is logged once. The worker checks the revision too: one that loads a schedule
+  without a named revision refuses the run. A task that relied on sharing the daemon's memory
+  or connections has to build what it needs itself.
 
 - `Schedule::ledger()` takes a ledger that can be read as well as written,
   `LedgerCommandInterface&LedgerQueryInterface`, since workers read back what was recorded.

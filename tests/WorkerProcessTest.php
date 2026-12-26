@@ -445,9 +445,42 @@ final class WorkerProcessTest extends TestCase
         $this->assertFileDoesNotExist("$this->dir/state");
         $this->assertSame(
             ['The worker process exited with code 78 without recording an outcome. The configuration it loaded is'
-                . ' not the revision its run was admitted under.'],
+                . ' not the revision its run was admitted under, or has no revision named with Schedule::revision().'],
             $dispatcher->failures,
         );
+    }
+
+    public function testRunAdmittedUnderAnotherRevisionIsNotGivenToAWorker(): void
+    {
+        $clock = new TestClock();
+        $dispatcher = $this->dispatcher(ignore: true);
+        $scheduler = $this->scheduler('state', $clock, $dispatcher);
+
+        $scheduler->tick();
+        $clock->advance('+1 minute');
+
+        // Admitted by the planner of another deployment, which did not get to start it.
+        $identity = new ExecutionIdentity('default', 'state', $clock->now());
+        $this->ledger()->admit($identity, 'another', $clock->now(), $clock->now()->modify('+1 hour'));
+
+        $scheduler->tick(true);
+
+        $this->assertFalse($scheduler->hasRunningChildren(), 'a worker would refuse it');
+        $this->assertFileDoesNotExist("$this->dir/state");
+        $this->assertSame(
+            ['No worker is started: the run was admitted under revision "another" and the schedule is at "fixture",'
+                . ' so a worker would refuse it.'],
+            $dispatcher->failures,
+        );
+
+        $record = $this->ledger()->find($identity);
+
+        // As a worker that refused it would have left it: without an outcome, for recovery.
+        $this->assertNotNull($record);
+        $this->assertSame('another', $record->sourceRevision);
+        $this->assertSame(LaunchFact::ProvenNotStarted, $record->launch);
+        $this->assertNull($record->outcome);
+        $this->assertFalse($record->holdsProcess());
     }
 
     public function testTaskWhosePreviousRunIsStillGoingIsSkipped(): void

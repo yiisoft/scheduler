@@ -37,7 +37,10 @@ final class Worker
     public const EXIT_INVALID_ENVELOPE = 64;
     /** The ledger does not hold this attempt as launched in this process. */
     public const EXIT_REJECTED = 77;
-    /** The schedule loaded is not the revision the occurrence was admitted under. */
+    /**
+     * The schedule loaded is not the revision the occurrence was admitted under, or has no
+     * revision named with {@see Schedule::revision()}.
+     */
     public const EXIT_CONFIGURATION_CHANGED = 78;
 
     private readonly LoggerInterface $logger;
@@ -86,6 +89,19 @@ final class Worker
             $this->logger->warning(
                 'Worker for task {task} of schedule {schedule}, attempt {attempt}, refused: the configuration'
                 . ' loaded is not the revision the occurrence was admitted under.',
+                $log,
+            );
+
+            return self::EXIT_CONFIGURATION_CHANGED;
+        }
+
+        // A revision worked out from the tasks stays what it was when the code behind a command
+        // name or a closure changes, so it is no proof that this is the deployment the
+        // occurrence was admitted under, whether or not the two read the same.
+        if (!$loaded->hasNamedRevision()) {
+            $this->logger->warning(
+                'Worker for task {task} of schedule {schedule}, attempt {attempt}, refused: the schedule'
+                . ' loaded has no revision named with Schedule::revision().',
                 $log,
             );
 
