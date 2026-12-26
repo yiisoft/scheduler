@@ -22,6 +22,8 @@ catch-up, overlap prevention and failure handling included.
 - Cron expressions and fixed intervals through a single `TriggerInterface` contract, written
   by hand or built a field at a time (`RecurringTask::daily()->at('05:00')`)
 - Tasks as callables, console commands, or queue messages (via [yiisoft/queue](https://github.com/yiisoft/queue))
+- Typed task kinds — application callables, programs, PHP scripts — each run by the executor
+  registered for its class, with kinds of your own registered the same way
 - Catch-up of missed runs and crash-resume through persisted checkpoints (any PSR-16 cache)
 - Overlap prevention across processes through any lock, with an adapter for [yiisoft/mutex](https://github.com/yiisoft/mutex)
 - PSR-14 events and per-schedule listeners (before / after / onFailure)
@@ -73,6 +75,8 @@ return [
 
 A task is one of:
 
+- a command: a value saying what runs, and run by the executor registered for its class. See
+  [below](#saying-what-a-task-runs);
 - the name of a console command, with its arguments and options if any;
 - a callable other than a string, since a string is always read as a command. It is called
   with the `TaskContext` of the run, as is: the container does not resolve its arguments, and
@@ -87,6 +91,108 @@ Each kind is handled by a handler of its own, and each passes on what it does no
 [symfony/console](https://github.com/symfony/console), `QueueTaskHandler` pushes a message and
 needs yiisoft/queue. The bundled configuration builds the chain from whatever is installed and
 registered, so a schedule of callables runs with neither package present.
+
+## Saying what a task runs
+
+The three task values above are read by what they happen to be: a string is the name of a
+console command, an object is a queue message if a producer is installed. That is short to
+write, and it leaves an application no way to add a kind of its own without joining in the
+guessing. A command says what it is instead:
+
+```php
+use Yiisoft\Scheduler\Executor\CallableCommand;
+use Yiisoft\Scheduler\Executor\PhpCommand;
+use Yiisoft\Scheduler\Executor\ProcessCommand;
+use Yiisoft\Scheduler\RecurringTask;
+
+// Application code, called in this process.
+RecurringTask::cron('0 5 * * *', CallableCommand::call($reconcile));
+
+// A method of a service, asked of the container of whichever process runs it.
+RecurringTask::cron('0 5 * * *', CallableCommand::of(ReportSender::class, 'sendDaily'));
+
+// A program, in a process of its own.
+RecurringTask::every('10 minutes', new ProcessCommand('/usr/bin/rsync', ['-a', '/data', '/backup']));
+
+// A PHP script, under the PHP running the scheduler.
+RecurringTask::cron('0 5 * * *', new PhpCommand('bin/console', ['app:report', '--since=yesterday']));
+```
+
+What runs a command is decided by one map, by the exact class of the command:
+
+```php
+use Yiisoft\Scheduler\Executor\ExecutorMap;
+use Yiisoft\Scheduler\Handler\CommandTaskHandler;
+
+$handler = new CommandTaskHandler(
+    ExecutorMap::standard($container)->with([HttpCommand::class => new HttpExecutor($client)]),
+);
+```
+
+`ExecutorMap::standard()` registers the three kinds above; `with()` adds the kinds of an
+application, each a class implementing `CommandInterface` and an executor implementing
+`ExecutorInterface`. The bundled configuration builds this handler in front of the older chain,
+so a schedule can hold commands and the older task values at once.
+
+Three things follow from a command being matched by its exact class:
+
+- a subclass is a kind of its own. Nothing inherits an executor, so a command class that was
+  registered and a subclass of it that was not are told apart rather than run alike;
+- a command class nobody registered fails saying so, naming the class and what is registered.
+  It does not fall through to a handler that would read it as something else;
+- what runs a task is in the map rather than spread across the handlers, so reading the map is
+  reading the dispatch.
+
+A `ProcessCommand` is given to the operating system as a program and a list of arguments, with
+no shell between the two. An argument holding a space, a quote, a `$` or a `;` reaches the
+program as one argument with those characters in it, and starts nothing else. On Windows a
+program is started with one command line rather than a list, so each argument is quoted the way
+the Microsoft C runtime reads a command line back. A program that parses its command line by
+other rules, `cmd.exe` and the batch files it runs among them, may read an argument differently
+from how it was written.
+
+A `PhpCommand` is the same thing with the PHP binary in front of the script. By default that is
+the binary running the scheduler, `PHP_BINARY` of the process that runs the command, rather
+than whichever `php` a `PATH` resolves to. The binary is all that is taken from the scheduler:
+the options the scheduler itself was started with, a `-d memory_limit=-1` or a `-c` among them,
+are not passed on, and the script runs under the configuration that binary reads when started
+without them. What the script needs is set on the command, in `options`:
+
+```php
+new PhpCommand('bin/console', ['app:report'], options: ['-d', 'memory_limit=1G', '-c', '/etc/php/cron.ini']);
+```
+
+`options` takes `-c`, `-d`, `-n` and `-z`, or the same by their long names. Anything else is
+refused: PHP started with `-v` or `-l` exits with zero without running the script.
+
+A program is a process of the operating system's rather than a child the scheduler keeps track
+of. `schedule:work` shutting down signals the task processes it forked, and a task process
+passes the `SIGTERM` on to the program it started and ends once the program has. That needs
+`ext-pcntl` and `ext-posix`. A program that ignores `SIGTERM` is killed with its task process
+when the daemon resorts to `SIGKILL` after its five seconds: each task process is the leader of
+a process group of its own, and the daemon signals the group. The group is watched for those
+five seconds whether or not its task process is still there, so whatever a program started
+that is still running once the program and its task process have ended is killed as well. A
+program started where those extensions are missing, or on Windows, is left running, so give a
+task there a program that can be left to finish.
+
+The same holds without the daemon. A `schedule:run` started by cron, or any other process a
+`SIGTERM` would end, passes the signal on to the program it is waiting for, gives it five
+seconds and kills it, and then ends of the signal itself. A process that handles `SIGTERM`
+itself is left to decide what to do with it, and waits for the program as it would have.
+
+`CallableCommand::of()` names a service and a method instead of holding a callable. It is
+resolved by the container the executor was built with, which is the container of the process
+doing the work: a task declared in a configuration file can then use the services of the
+process that runs it, which a closure written in that file cannot.
+
+The service is asked for as the command is run, not as it is declared. In the forked mode of
+`schedule:work` that is still not a fresh container: the child is a copy of the parent, and the
+bundled configuration gives the executor the container the parent was built from. A service
+that container had already built before the fork is the one answered with, carrying whatever
+connections or other resources it took in the parent. A child does not build an application of
+its own, so a service called this way should acquire such resources when it is called rather
+than when it is constructed.
 
 ## Building the expression
 
@@ -202,8 +308,8 @@ A few things to know about the forked mode:
   `--max-processes` caps the total as well: once that many are running, the next due task
   waits for a slot instead of being started alongside them;
 - stopping the daemon asks the running tasks to stop with `SIGTERM` and waits five seconds for
-  them before resorting to `SIGKILL`. That needs `ext-posix`; without it they are left running,
-  to finish on their own.
+  them, and for whatever they started, before resorting to `SIGKILL`. That needs `ext-posix`;
+  without it they are left running, to finish on their own.
 
 `schedule:run` exits between runs, so a persisted checkpoint is the only way for it to tell
 which runs already happened: it requires a stateful schedule and reports an error without one.
@@ -390,6 +496,16 @@ where it is written, so two created in a loop are one task as far as the identif
 concerned, and moving one to another line makes it a task the checkpoint has never seen. An
 object is described by its class and not by what it was constructed with, so `new
 SendReport('eu')` and `new SendReport('us')` are one task too.
+
+A command is described by its class and by what it says it runs, so two command classes that
+read alike are still two tasks, and a console command whose name happens to read like a command
+is not that command either. `CallableCommand::of()` reads as
+`service(ReportSender::sendDaily)` and `CallableCommand::call()` as `callable(...)` around the
+file and line of a closure or the class and method of anything else, so a service asked of the
+container and a held object of the same class and method are two tasks. A held callable is
+still not described by what its closure captured or by what the object of its method holds:
+give `withId()` to each of two that share a declaration and differ only in that, and to any
+whose checkpoint has to survive a restart or a deploy that may move the closure to another line.
 
 ```php
 $tasks = [];
