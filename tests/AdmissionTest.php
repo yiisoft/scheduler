@@ -34,10 +34,15 @@ use Yiisoft\Scheduler\Tests\Support\WriteOnlyLedger;
 
 use function count;
 use function microtime;
+use function pcntl_waitpid;
+use function posix_kill;
 use function sleep;
 use function sprintf;
 use function str_contains;
 use function usleep;
+
+use const SIGKILL;
+use const WNOHANG;
 
 /**
  * Whether an occurrence can be started now: the task's own answer about overlapping itself, and
@@ -547,21 +552,7 @@ final class AdmissionTest extends TestCase
         $ledger->reauthorize($due, ExecutionAuthority::forAttempt($due, 1), $clock->now());
         $this->reap($scheduler);
 
-        $record = $ledger->find($due);
-
-        $this->assertNotNull($record);
-        $this->assertNull($record->outcome, 'the attempt that was replaced does not write over its replacement');
-        $this->assertSame(2, $record->attempt);
-        $this->assertTrue($record->holdsProcess(), 'and its process is the new attempt\'s to give up');
-        $this->assertCount(1, $logger->warnings);
-        $this->assertStringContainsString('The ledger refused what became of task', $logger->warnings[0]);
-
-        // The schedule has not moved past the occurrence: it is offered again, and answered
-        // from the ledger, which has it waiting on the process of the attempt before.
-        $this->assertSame(1, $scheduler->tick(true));
-        $this->assertFalse($scheduler->hasRunningChildren());
-        $this->assertCount(2, $logger->warnings);
-        $this->assertStringContainsString('still holds the process of an earlier attempt', $logger->warnings[1]);
+        $this->assertTheRefusedOutcomeLeftTheRunDue($scheduler, $ledger, $due, $logger);
     }
 
     #[RequiresPhpExtension('pcntl')]
@@ -580,30 +571,21 @@ final class AdmissionTest extends TestCase
         $scheduler->tick();
         $clock->advance('+1 minute');
         $due = new ExecutionIdentity('default', 'report', $clock->now());
-        $scheduler->tick(true);
 
-        // Recovery gives the execution to another attempt while the worker is at it, and the
-        // planner is stopped before the worker is through.
-        $ledger->reauthorize($due, ExecutionAuthority::forAttempt($due, 1), $clock->now());
-        $scheduler->stop();
-        $scheduler->run(0.01);
+        try {
+            $scheduler->tick(true);
 
-        $record = $ledger->find($due);
+            // Recovery gives the execution to another attempt while the worker is at it, and
+            // the planner is stopped before the worker is through.
+            $ledger->reauthorize($due, ExecutionAuthority::forAttempt($due, 1), $clock->now());
+            $scheduler->stop();
+            $scheduler->run(0.01);
 
-        $this->assertFalse($scheduler->hasRunningChildren());
-        $this->assertNotNull($record);
-        $this->assertNull($record->outcome, 'the attempt that was replaced does not write over its replacement');
-        $this->assertSame(2, $record->attempt);
-        $this->assertTrue($record->holdsProcess(), 'and its process is the new attempt\'s to give up');
-        $this->assertCount(1, $logger->warnings);
-        $this->assertStringContainsString('The ledger refused what became of task', $logger->warnings[0]);
-
-        // The schedule has not moved past the occurrence: it is offered again, and answered
-        // from the ledger, which has it waiting on the process of the attempt before.
-        $this->assertSame(1, $scheduler->tick(true));
-        $this->assertFalse($scheduler->hasRunningChildren());
-        $this->assertCount(2, $logger->warnings);
-        $this->assertStringContainsString('still holds the process of an earlier attempt', $logger->warnings[1]);
+            $this->assertFalse($scheduler->hasRunningChildren());
+            $this->assertTheRefusedOutcomeLeftTheRunDue($scheduler, $ledger, $due, $logger);
+        } finally {
+            $this->kill($ledger->find($due)?->process?->pid);
+        }
     }
 
     #[RequiresPhpExtension('pcntl')]
@@ -674,7 +656,7 @@ final class AdmissionTest extends TestCase
     }
 
     #[RequiresPhpExtension('pcntl')]
-    public function testAChildGivesBackItsOwnLaunchWhereTheRecordHoldsAnotherOfTheSameHostAndPid(): void
+    public function testAChildNamesTheLaunchTheLedgerAcceptedForItWhereTheRecordHoldsAnotherOfTheSameHostAndPid(): void
     {
         $ledger = new InterceptedLedger();
         $clock = new TestClock();
@@ -687,35 +669,77 @@ final class AdmissionTest extends TestCase
         $due = new ExecutionIdentity('default', 'report', $clock->now());
         $scheduler->tick(true);
 
-        $accepted = $ledger->launches[0]->record?->process;
-
-        $this->assertNotNull($accepted);
-
-        // The process is given up and the execution given to another attempt, whose launch is
-        // handed the host and the pid of the one before: what the record holds now matches the
-        // child in both and is not the launch the ledger accepted for it.
-        $first = ExecutionAuthority::forAttempt($due, 1);
-        $second = ExecutionAuthority::forAttempt($due, 2);
-        $ledger->releaseProcess($due, $first, $accepted, null, $clock->now());
-        $ledger->reauthorize($due, $first, $clock->now());
-        $ledger->claim($due, $second, $clock->now());
-        $ledger->recordLaunch(
-            $due,
-            $second,
-            LaunchFact::Started,
-            new LaunchDescription($accepted->host, $accepted->pid),
-            $clock->now(),
-        );
-
+        $accepted = $this->launchAgainOnTheSameHostAndPid($ledger, $due, $clock->now());
         $this->reap($scheduler);
 
-        $held = $ledger->find($due)?->process;
-
-        $this->assertCount(2, $ledger->releases, 'the one made above, and the child\'s');
-        $this->assertSame($accepted, $ledger->releases[1], 'the child names the launch accepted for it');
+        // Refused, the record being another attempt's by now. What is established is which
+        // process the child named.
+        $this->assertCount(2, $ledger->releases, 'the one that made room for the other launch, and the child\'s');
+        $this->assertSame($accepted, $ledger->releases[1]);
         $this->assertSame(1, $ledger->releases[1]->attempt);
-        $this->assertSame(2, $held?->attempt, 'and the launch made since is still held');
-        $this->assertSame($accepted->pid, $held->pid);
+    }
+
+    #[RequiresPhpExtension('pcntl')]
+    #[RequiresPhpExtension('posix')]
+    public function testAChildStoppedOnTheWayOutGivesBackTheLaunchTheLedgerAcceptedForIt(): void
+    {
+        $ledger = new InterceptedLedger();
+        $clock = new TestClock();
+        $task = RecurringTask::cron('* * * * *', static function (): void {
+            sleep(30);
+        })->withId('report');
+        $schedule = (new Schedule())->stateful(new InMemoryCache())->ledger($ledger)->task($task);
+
+        $scheduler = new Scheduler([$schedule], new CallableTaskHandler(), $clock);
+        $scheduler->tick();
+        $clock->advance('+1 minute');
+
+        try {
+            $scheduler->tick(true);
+            $scheduler->stop();
+            $scheduler->run(0.01);
+
+            $this->assertFalse($scheduler->hasRunningChildren());
+            $this->assertCount(1, $ledger->launches);
+            $this->assertCount(1, $ledger->releases);
+            $this->assertSame($ledger->launches[0]->record?->process, $ledger->releases[0]);
+            $this->assertSame(1, $ledger->releases[0]->attempt);
+            $this->assertSame([], $ledger->holdingProcess('default', 10));
+        } finally {
+            $this->kill(($ledger->launches[0] ?? null)?->record?->process?->pid);
+        }
+    }
+
+    #[RequiresPhpExtension('pcntl')]
+    #[RequiresPhpExtension('posix')]
+    public function testAChildStoppedOnTheWayOutNamesTheLaunchTheLedgerAcceptedForItToo(): void
+    {
+        $ledger = new InterceptedLedger();
+        $clock = new TestClock();
+        $task = RecurringTask::cron('* * * * *', static function (): void {
+            sleep(30);
+        })->withId('report');
+        $schedule = (new Schedule())->stateful(new InMemoryCache())->ledger($ledger)->task($task);
+
+        $scheduler = new Scheduler([$schedule], new CallableTaskHandler(), $clock);
+        $scheduler->tick();
+        $clock->advance('+1 minute');
+        $due = new ExecutionIdentity('default', 'report', $clock->now());
+
+        try {
+            $scheduler->tick(true);
+
+            $accepted = $this->launchAgainOnTheSameHostAndPid($ledger, $due, $clock->now());
+            $scheduler->stop();
+            $scheduler->run(0.01);
+
+            $this->assertFalse($scheduler->hasRunningChildren());
+            $this->assertCount(2, $ledger->releases, 'the one that made room for the other launch, and the child\'s');
+            $this->assertSame($accepted, $ledger->releases[1]);
+            $this->assertSame(1, $ledger->releases[1]->attempt);
+        } finally {
+            $this->kill(($ledger->launches[0] ?? null)?->record?->process?->pid);
+        }
     }
 
     #[RequiresPhpExtension('pcntl')]
@@ -880,6 +904,79 @@ final class AdmissionTest extends TestCase
         $ledger->recordLaunch($identity, $authority, LaunchFact::Started, new LaunchDescription('elsewhere', 4242), $at);
 
         return $identity;
+    }
+
+    /**
+     * Gives the execution a child was started for to another attempt and records a launch for
+     * that one with the host and the pid of the child: what the record holds from then on
+     * matches the child in both and is not the launch the ledger accepted for it.
+     *
+     * @return LaunchDescription The launch the ledger accepted for the child.
+     */
+    private function launchAgainOnTheSameHostAndPid(
+        InterceptedLedger $ledger,
+        ExecutionIdentity $due,
+        DateTimeImmutable $at,
+    ): LaunchDescription {
+        $accepted = $ledger->launches[0]->record?->process;
+
+        $this->assertNotNull($accepted);
+
+        $first = ExecutionAuthority::forAttempt($due, 1);
+        $second = ExecutionAuthority::forAttempt($due, 2);
+        $ledger->releaseProcess($due, $first, $accepted, null, $at);
+        $ledger->reauthorize($due, $first, $at);
+        $ledger->claim($due, $second, $at);
+        $ledger->recordLaunch($due, $second, LaunchFact::Started, new LaunchDescription($accepted->host, $accepted->pid), $at);
+
+        $this->assertSame(2, $ledger->find($due)?->process?->attempt);
+
+        return $accepted;
+    }
+
+    /**
+     * What is left of a worker's run whose outcome the ledger refused because recovery had given
+     * the execution to another attempt: nothing written over that attempt, and an occurrence
+     * the schedule has not moved past.
+     *
+     * @param AbstractLogger&object{warnings: list<string>} $logger
+     */
+    private function assertTheRefusedOutcomeLeftTheRunDue(
+        Scheduler $scheduler,
+        InMemoryLedger $ledger,
+        ExecutionIdentity $due,
+        AbstractLogger $logger,
+    ): void {
+        $record = $ledger->find($due);
+
+        $this->assertNotNull($record);
+        $this->assertNull($record->outcome, 'the attempt that was replaced does not write over its replacement');
+        $this->assertSame(2, $record->attempt);
+        $this->assertTrue($record->holdsProcess(), 'and its process is the new attempt\'s to give up');
+        $this->assertCount(1, $logger->warnings);
+        $this->assertStringContainsString('The ledger refused what became of task', $logger->warnings[0]);
+
+        // Offered again, and answered from the ledger, which has it waiting on the process of
+        // the attempt before.
+        $this->assertSame(1, $scheduler->tick(true));
+        $this->assertFalse($scheduler->hasRunningChildren());
+        $this->assertCount(2, $logger->warnings);
+        $this->assertStringContainsString('still holds the process of an earlier attempt', $logger->warnings[1]);
+    }
+
+    /**
+     * Ends a task process a test started and did not get to stop, so that one failing early
+     * does not leave it behind. Only a child of this process that is still running is
+     * signalled: a pid already collected is not this test's any more.
+     */
+    private function kill(?int $pid): void
+    {
+        if (null === $pid || 0 !== pcntl_waitpid($pid, $status, WNOHANG)) {
+            return;
+        }
+
+        posix_kill($pid, SIGKILL);
+        pcntl_waitpid($pid, $status);
     }
 
     /**
