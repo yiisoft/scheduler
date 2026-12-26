@@ -169,6 +169,7 @@ final class RecurringTaskTest extends TestCase
         $this->expectException(LogicException::class);
         $this->expectExceptionMessage("the value at ['o']['deep'] is of type \"stdClass\"");
 
+        // @phpstan-ignore argument.type (An object in the payload is what the task has to reject.)
         RecurringTask::cron('* * * * *', GenericMessage::fromPayload('t', ['o' => ['deep' => new stdClass()]]));
     }
 
