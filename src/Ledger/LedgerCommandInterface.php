@@ -78,6 +78,20 @@ interface LedgerCommandInterface
     ): TransitionResult;
 
     /**
+     * Records that the worker launched for this attempt is beginning the work.
+     *
+     * Only for an attempt whose launch is recorded as started, and once: a second report is
+     * refused, so of two processes that both believe they are that worker one begins and the
+     * other is told it may not. The moment is kept on the record beside the moment of the
+     * launch, as the two points a limit on the run is measured from. Nothing here enforces one.
+     */
+    public function recordStart(
+        ExecutionIdentity $identity,
+        ExecutionAuthority $authority,
+        DateTimeImmutable $at,
+    ): TransitionResult;
+
+    /**
      * Records what the work came to.
      *
      * The first outcome written stands. A later one is refused rather than applied, because the

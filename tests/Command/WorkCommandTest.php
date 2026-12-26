@@ -79,8 +79,8 @@ final class WorkCommandTest extends TestCase
 
     public function testValidSleepRunsUntilStopped(): void
     {
-        // Sequential, because the task stops the loop through a shared reference; a forked
-        // child would stop only its own copy of the scheduler.
+        // Sequential, because the task stops the loop through a shared reference, which a
+        // worker process would not share.
         $tester = new CommandTester(new WorkCommand($this->selfStoppingScheduler()));
         $exitCode = $tester->execute(['--sleep' => '0.01', '--sequential' => true]);
 

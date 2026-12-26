@@ -57,6 +57,17 @@ final class ExecutionRecord
          * risk is a fact about the execution's history, not a state it leaves.
          */
         public readonly bool $mayHaveRunBefore = false,
+        /**
+         * When the launch of this attempt was recorded, whatever came of it. Where a deadline
+         * for a worker to begin is counted from.
+         */
+        public readonly ?DateTimeImmutable $launchedAt = null,
+        /**
+         * When the worker of this attempt recorded that it was beginning the work. Where a
+         * limit on how long the work may take is counted from. Null for an attempt that ran no
+         * worker, and for one whose worker never got that far.
+         */
+        public readonly ?DateTimeImmutable $startedAt = null,
     ) {}
 
     /** Whether a business outcome is recorded. Says nothing about the process. */

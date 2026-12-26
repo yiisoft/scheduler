@@ -54,8 +54,8 @@
         "yiisoft/db-sqlite": "To keep the execution ledger in a local SQLite file, which needs no database server.",
         "yiisoft/mutex": "To prevent overlapping runs across processes.",
         "yiisoft/queue": "To push due tasks to a queue instead of running them in the scheduler process.",
-        "ext-pcntl": "To handle signals and run due tasks in parallel in the schedule:work command.",
-        "ext-posix": "To stop forked task processes gracefully when schedule:work shuts down."
+        "ext-pcntl": "To handle signals in the schedule:work command.",
+        "ext-posix": "To take a run back as soon as the process on this host that claimed it is gone."
     },
     "autoload": {
         "psr-4": {

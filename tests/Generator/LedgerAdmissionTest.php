@@ -11,10 +11,12 @@ use Yiisoft\Scheduler\Handler\CallableTaskHandler;
 use Yiisoft\Scheduler\Ledger\ExecutionIdentity;
 use Yiisoft\Scheduler\Ledger\InMemoryLedger;
 use Yiisoft\Scheduler\Ledger\LedgerCommandInterface;
+use Yiisoft\Scheduler\Ledger\LedgerQueryInterface;
 use Yiisoft\Scheduler\RecurringTask;
 use Yiisoft\Scheduler\Schedule;
 use Yiisoft\Scheduler\Scheduler;
 use Yiisoft\Scheduler\TaskContext;
+use Yiisoft\Scheduler\Tests\Support\AdmittedLedger;
 use Yiisoft\Scheduler\Tests\Support\InMemoryCache;
 use Yiisoft\Scheduler\Tests\Support\TestClock;
 use Yiisoft\Scheduler\Tests\Support\UnwritableLedger;
@@ -30,7 +32,7 @@ final class LedgerAdmissionTest extends TestCase
 {
     public function testEveryEmittedOccurrenceWasAdmittedFirst(): void
     {
-        $ledger = new InMemoryLedger();
+        $ledger = new AdmittedLedger();
         $cache = new InMemoryCache();
         $clock = new TestClock();
         $task = RecurringTask::every(60, static fn() => null);
@@ -40,7 +42,7 @@ final class LedgerAdmissionTest extends TestCase
         $clock->advance('+3 minutes');
         (new Scheduler([$this->schedule($cache, $ledger, $task)], new CallableTaskHandler(), $clock))->tick();
 
-        $admitted = $ledger->unresolved('default', 10);
+        $admitted = $ledger->admissions();
 
         $this->assertCount(3, $admitted);
         $this->assertSame($task->getId(), $admitted[0]->identity->taskId);
@@ -64,12 +66,12 @@ final class LedgerAdmissionTest extends TestCase
             // The point of the test is what the checkpoint holds afterwards.
         }
 
-        $ledger = new InMemoryLedger();
+        $ledger = new AdmittedLedger();
         (new Scheduler([$this->schedule($cache, $ledger, $task)], new CallableTaskHandler(), $clock))->tick();
 
         $this->assertCount(
             1,
-            $ledger->unresolved('default', 10),
+            $ledger->admissions(),
             'the checkpoint never moved past the occurrence that was not recorded',
         );
     }
@@ -115,12 +117,14 @@ final class LedgerAdmissionTest extends TestCase
         $scheduler = new Scheduler([$schedule], new CallableTaskHandler(), $clock);
         $scheduler->tick();
         $clock->advance('+1 minute');
+        $due = $clock->now();
         $scheduler->tick();
 
-        $admitted = $ledger->unresolved('default', 1);
+        // Found by what it is rather than in the backlog: the run was made, and is not in it.
+        $record = $ledger->find(new ExecutionIdentity('default', 'daily', $due));
 
-        $this->assertCount(1, $admitted);
-        $this->assertSame('release-41', $admitted[0]->sourceRevision);
+        $this->assertNotNull($record);
+        $this->assertSame('release-41', $record->sourceRevision);
     }
 
     public function testARevisionIsNotEmpty(): void
@@ -135,7 +139,7 @@ final class LedgerAdmissionTest extends TestCase
     {
         // Only the latest missed run fires, so the ones passed over are never executed and
         // there is no execution to keep a record of.
-        $ledger = new InMemoryLedger();
+        $ledger = new AdmittedLedger();
         $cache = new InMemoryCache();
         $clock = new TestClock();
         $task = RecurringTask::every(60, static fn() => null);
@@ -147,7 +151,7 @@ final class LedgerAdmissionTest extends TestCase
         $schedule = $this->schedule($cache, $ledger, $task)->processOnlyLastMissedRun();
         (new Scheduler([$schedule], new CallableTaskHandler(), $clock))->tick();
 
-        $this->assertCount(1, $ledger->unresolved('default', 10));
+        $this->assertCount(1, $ledger->admissions());
     }
 
     public function testARedefinedTaskIsAdmittedUnderANewRevision(): void
@@ -190,7 +194,7 @@ final class LedgerAdmissionTest extends TestCase
 
     public function testATaskAddedAfterTheSchedulerWasBuiltIsAdmittedUnderARevisionThatDescribesIt(): void
     {
-        $ledger = new InMemoryLedger();
+        $ledger = new AdmittedLedger();
         $clock = new TestClock();
         $cache = new InMemoryCache();
         $schedule = $this->schedule($cache, $ledger, RecurringTask::every(60, [self::class, 'reportDaily'])->withId('daily'));
@@ -206,7 +210,7 @@ final class LedgerAdmissionTest extends TestCase
         $clock->advance('+10 minutes');
         $scheduler->tick();
 
-        $admitted = $ledger->unresolved('default', 10);
+        $admitted = $ledger->admissions();
         $revisions = [];
 
         foreach ($admitted as $record) {
@@ -237,7 +241,7 @@ final class LedgerAdmissionTest extends TestCase
      */
     private function revisionOf(RecurringTask $task): string
     {
-        $ledger = new InMemoryLedger();
+        $ledger = new AdmittedLedger();
         $clock = new TestClock();
         $cache = new InMemoryCache();
 
@@ -245,14 +249,14 @@ final class LedgerAdmissionTest extends TestCase
         $clock->advance('+10 minutes');
         (new Scheduler([$this->schedule($cache, $ledger, $task)], new CallableTaskHandler(), $clock))->tick();
 
-        $admitted = $ledger->unresolved('default', 1);
+        $admitted = $ledger->admissions();
 
-        $this->assertCount(1, $admitted, 'an occurrence has to be admitted for its revision to be read');
+        $this->assertNotEmpty($admitted, 'an occurrence has to be admitted for its revision to be read');
 
         return $admitted[0]->sourceRevision;
     }
 
-    private function schedule(InMemoryCache $cache, LedgerCommandInterface $ledger, RecurringTask $task): Schedule
+    private function schedule(InMemoryCache $cache, LedgerCommandInterface&LedgerQueryInterface $ledger, RecurringTask $task): Schedule
     {
         return (new Schedule())
             ->stateful($cache)
