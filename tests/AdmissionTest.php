@@ -34,6 +34,7 @@ use Yiisoft\Scheduler\Tests\Support\WriteOnlyLedger;
 
 use function count;
 use function microtime;
+use function sleep;
 use function sprintf;
 use function str_contains;
 use function usleep;
@@ -554,6 +555,55 @@ final class AdmissionTest extends TestCase
         $this->assertTrue($record->holdsProcess(), 'and its process is the new attempt\'s to give up');
         $this->assertCount(1, $logger->warnings);
         $this->assertStringContainsString('The ledger refused what became of task', $logger->warnings[0]);
+
+        // The schedule has not moved past the occurrence: it is offered again, and answered
+        // from the ledger, which has it waiting on the process of the attempt before.
+        $this->assertSame(1, $scheduler->tick(true));
+        $this->assertFalse($scheduler->hasRunningChildren());
+        $this->assertCount(2, $logger->warnings);
+        $this->assertStringContainsString('still holds the process of an earlier attempt', $logger->warnings[1]);
+    }
+
+    #[RequiresPhpExtension('pcntl')]
+    #[RequiresPhpExtension('posix')]
+    public function testAWorkersOutcomeTheLedgerRefusesIsNotAcknowledgedOnTheWayOutEither(): void
+    {
+        $ledger = new InMemoryLedger();
+        $clock = new TestClock();
+        $logger = $this->warnings();
+        $task = RecurringTask::cron('* * * * *', static function (): void {
+            sleep(30);
+        })->withId('report');
+        $schedule = (new Schedule())->stateful(new InMemoryCache())->ledger($ledger)->task($task);
+
+        $scheduler = new Scheduler([$schedule], new CallableTaskHandler(), $clock, null, $logger);
+        $scheduler->tick();
+        $clock->advance('+1 minute');
+        $due = new ExecutionIdentity('default', 'report', $clock->now());
+        $scheduler->tick(true);
+
+        // Recovery gives the execution to another attempt while the worker is at it, and the
+        // planner is stopped before the worker is through.
+        $ledger->reauthorize($due, ExecutionAuthority::forAttempt($due, 1), $clock->now());
+        $scheduler->stop();
+        $scheduler->run(0.01);
+
+        $record = $ledger->find($due);
+
+        $this->assertFalse($scheduler->hasRunningChildren());
+        $this->assertNotNull($record);
+        $this->assertNull($record->outcome, 'the attempt that was replaced does not write over its replacement');
+        $this->assertSame(2, $record->attempt);
+        $this->assertTrue($record->holdsProcess(), 'and its process is the new attempt\'s to give up');
+        $this->assertCount(1, $logger->warnings);
+        $this->assertStringContainsString('The ledger refused what became of task', $logger->warnings[0]);
+
+        // The schedule has not moved past the occurrence: it is offered again, and answered
+        // from the ledger, which has it waiting on the process of the attempt before.
+        $this->assertSame(1, $scheduler->tick(true));
+        $this->assertFalse($scheduler->hasRunningChildren());
+        $this->assertCount(2, $logger->warnings);
+        $this->assertStringContainsString('still holds the process of an earlier attempt', $logger->warnings[1]);
     }
 
     #[RequiresPhpExtension('pcntl')]
@@ -621,6 +671,51 @@ final class AdmissionTest extends TestCase
         $this->assertSame($ledger->launches[0]->record?->process, $ledger->releases[0]);
         $this->assertSame(1, $ledger->releases[0]->attempt);
         $this->assertSame([], $ledger->holdingProcess('default', 10));
+    }
+
+    #[RequiresPhpExtension('pcntl')]
+    public function testAChildGivesBackItsOwnLaunchWhereTheRecordHoldsAnotherOfTheSameHostAndPid(): void
+    {
+        $ledger = new InterceptedLedger();
+        $clock = new TestClock();
+        $task = RecurringTask::cron('* * * * *', static fn() => null)->withId('report');
+        $schedule = (new Schedule())->stateful(new InMemoryCache())->ledger($ledger)->task($task);
+
+        $scheduler = new Scheduler([$schedule], new CallableTaskHandler(), $clock);
+        $scheduler->tick();
+        $clock->advance('+1 minute');
+        $due = new ExecutionIdentity('default', 'report', $clock->now());
+        $scheduler->tick(true);
+
+        $accepted = $ledger->launches[0]->record?->process;
+
+        $this->assertNotNull($accepted);
+
+        // The process is given up and the execution given to another attempt, whose launch is
+        // handed the host and the pid of the one before: what the record holds now matches the
+        // child in both and is not the launch the ledger accepted for it.
+        $first = ExecutionAuthority::forAttempt($due, 1);
+        $second = ExecutionAuthority::forAttempt($due, 2);
+        $ledger->releaseProcess($due, $first, $accepted, null, $clock->now());
+        $ledger->reauthorize($due, $first, $clock->now());
+        $ledger->claim($due, $second, $clock->now());
+        $ledger->recordLaunch(
+            $due,
+            $second,
+            LaunchFact::Started,
+            new LaunchDescription($accepted->host, $accepted->pid),
+            $clock->now(),
+        );
+
+        $this->reap($scheduler);
+
+        $held = $ledger->find($due)?->process;
+
+        $this->assertCount(2, $ledger->releases, 'the one made above, and the child\'s');
+        $this->assertSame($accepted, $ledger->releases[1], 'the child names the launch accepted for it');
+        $this->assertSame(1, $ledger->releases[1]->attempt);
+        $this->assertSame(2, $held?->attempt, 'and the launch made since is still held');
+        $this->assertSame($accepted->pid, $held->pid);
     }
 
     #[RequiresPhpExtension('pcntl')]
