@@ -22,7 +22,7 @@ use Yiisoft\Scheduler\Ledger\LedgerCommandInterface;
 use Yiisoft\Scheduler\Ledger\LedgerQueryInterface;
 use Yiisoft\Scheduler\Worker\WorkerLauncher;
 
-/** @var array{'yiisoft/scheduler': array{tasks: iterable<RecurringTask>, workerCommand?: list<string>|null}} $params */
+/** @var array{'yiisoft/scheduler': array{tasks: iterable<RecurringTask>, workerCommand?: list<string>|null, revision?: string|null}} $params */
 
 return [
     ClockInterface::class => SystemClock::class,
@@ -116,6 +116,14 @@ return [
             if ($ledger instanceof LedgerCommandInterface && $ledger instanceof LedgerQueryInterface) {
                 $schedule->ledger($ledger);
             }
+        }
+
+        // What the application deployed, where it says so: every occurrence is admitted under it,
+        // and a worker runs one only where it loads the schedule at the same revision.
+        $revision = $params['yiisoft/scheduler']['revision'] ?? null;
+
+        if (null !== $revision) {
+            $schedule->revision($revision);
         }
 
         foreach ($params['yiisoft/scheduler']['tasks'] as $task) {

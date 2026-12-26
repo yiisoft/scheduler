@@ -576,6 +576,16 @@ names it, and that value is what is recorded, the same on every host of the depl
 $schedule->revision($releaseTag);
 ```
 
+With the Yii configuration, the `revision` key of the `yiisoft/scheduler` params is what the
+schedule is given:
+
+```php
+// config/params.php
+'yiisoft/scheduler' => [
+    'revision' => $releaseTag,
+],
+```
+
 `DbLedger` is the ledger to give it. It keeps the records in a database through
 [yiisoft/db](https://github.com/yiisoft/db), and SQLite is the default because it gives
 transactions without a server to operate:
