@@ -2,6 +2,7 @@
 
 ## 1.0.0 under development
 
+- Chg #57: Ask for PHPStan 2.4 at the least and fix what it reports: a check for the owner of a claimed record in `Checkpoint::write()` that was always true (@KalimeroMK)
 - Chg #53: Analyse the code with [PHPStan](https://phpstan.org/) instead of Psalm, and run mutation testing with Infection itself rather than the Roave plugin that brought Psalm with it. `CronExpressionTrigger::getNextRunDate()` and `getNextRunDateAtOrAfter()` now say they answer with a date rather than with a date or null, which is what they have always done (@KalimeroMK)
 - Bug #36: Fix a scheduler that outlives its ticks never picking up the rest of a backlog its bound left behind; only a write by another process moved the revision the pending runs are held against, so the same process kept an empty heap over work nobody else was going to touch and the replay waited for a restart (@KalimeroMK)
 - Enh #36: Bound how far one tick walks the backlog of a single task to ten thousand occurrences, a week of a task due every minute, and leave the rest to the tick after it; a trigger without `TriggerRangeInterface` can only be walked a date at a time, so a task whose last run was a year ago used to spend a year of dates before emitting the first one. Nothing is skipped: each tick seeds from the checkpoint and carries on where the one before stopped (@KalimeroMK)
