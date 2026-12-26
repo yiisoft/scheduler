@@ -7,6 +7,7 @@ namespace Yiisoft\Scheduler\Generator;
 use DateTimeImmutable;
 use Psr\Clock\ClockInterface;
 use Yiisoft\Scheduler\Exception\LogicException;
+use Yiisoft\Scheduler\Lock\FileLock;
 use Yiisoft\Scheduler\RecurringTask;
 use Yiisoft\Scheduler\Schedule;
 use Yiisoft\Scheduler\TaskContext;
@@ -44,14 +45,36 @@ final class TaskGenerator
     private ?TriggerHeap $heap = null;
     private int $heapRevision = -1;
     private readonly Checkpoint $checkpoint;
+    private readonly ScheduleOwnership $ownership;
+    private bool $owned = false;
+    private bool $fenced = false;
+    /** @var array{reclaimable: int, live: int, unknown: int, otherRevision: int}|null */
+    private ?array $foundOnTakeover = null;
     /** @var array<string, int> Task id to insertion index, ordering the runs of a shared due time. */
     private array $indices = [];
+    /** @var array<string, string> Task id to the description of the task, for the revision. */
+    private array $descriptions = [];
+    /** @var array<string, string> Task id to the revision worked out from its description. */
+    private array $taskRevisions = [];
 
     public function __construct(
         private readonly Schedule $schedule,
         private readonly ClockInterface $clock,
     ) {
-        $this->checkpoint = new Checkpoint($schedule->getName(), $schedule->getState(), $schedule->getLock());
+        $lock = $schedule->getLock();
+
+        // Who is planning a schedule is settled by a read and a write of its state, which only
+        // a lock makes one step. A schedule with a state and no lock of its own is given one
+        // that holds between the processes of this host, which is as far as the ownership of a
+        // schedule goes anyway. Named after the schedule alone, because a state has no name to
+        // add: two applications of one host that keep states of their own under one schedule
+        // name take turns at this lock, and are told apart by a lock() of their own.
+        if (null === $lock && $schedule->isStateful()) {
+            $lock = FileLock::inTemporaryDirectory(ScheduleOwnership::keyFor($schedule->getName()));
+        }
+
+        $this->checkpoint = new Checkpoint($schedule->getName(), $schedule->getState(), $lock);
+        $this->ownership = new ScheduleOwnership($schedule->getName(), $schedule->getState(), $lock);
     }
 
     public function getSchedule(): Schedule
@@ -68,11 +91,26 @@ final class TaskGenerator
     {
         $now = $this->clock->now();
 
-        if (!$this->checkpoint->acquire($this->taskIds())) {
+        // The lock first, and who is planning asked under it: every run claimed below is then
+        // claimed with the schedule still this process's, because taking a schedule over needs
+        // the same lock.
+        if ($this->fenced || !$this->checkpoint->acquire($this->taskIds(), $this->taskRevisions())) {
             return;
         }
 
+        $planning = $this->owned;
+
         try {
+            if (!$this->ownLocked($now)) {
+                return;
+            }
+
+            // Taken on by this tick, so whatever is claimed was claimed by the process before
+            // this one. Read while the lock is held and before any of it is handed out again.
+            if (!$planning && $this->schedule->isStateful()) {
+                $this->foundOnTakeover = $this->checkpoint->unresolvedClaims($now, $this->schedule->getReclaimAfter());
+            }
+
             $heap = $this->heap();
             /** @var array<string, int> $walked How far this tick has gone into each backlog. */
             $walked = [];
@@ -147,15 +185,26 @@ final class TaskGenerator
      *
      * The daemon loop sleeps until this date instead of polling on a fixed interval. When the
      * schedule lock is held by another process, null is returned: that process is the one
-     * driving the schedule, so there is nothing here to wake up for.
+     * driving the schedule, so there is nothing here to wake up for. The same where another
+     * process is planning the schedule.
+     *
+     * Asking is not planning. A process that is not planning the schedule already takes it on
+     * to answer and hands it back before the schedule lock is let go, so the answer is worked
+     * out as any other is and no other process ever finds the schedule held over a question.
      */
     public function getNextRunDate(): ?DateTimeImmutable
     {
-        if (!$this->checkpoint->acquire($this->taskIds())) {
+        if ($this->fenced || !$this->checkpoint->acquire($this->taskIds(), $this->taskRevisions())) {
             return null;
         }
 
+        $planning = $this->owned;
+
         try {
+            if (!$this->ownLocked($this->clock->now())) {
+                return null;
+            }
+
             $heap = $this->heap();
             $next = $heap->isEmpty() ? null : $heap->top()[0];
             $reclaim = $this->checkpoint->nextReclaimDate($this->clock->now(), $this->schedule->getReclaimAfter());
@@ -166,7 +215,13 @@ final class TaskGenerator
 
             return null === $next || $reclaim < $next ? $reclaim : $next;
         } finally {
-            $this->checkpoint->release();
+            try {
+                if (!$planning && $this->owned) {
+                    $this->ownership->whileLocked(fn() => $this->disown());
+                }
+            } finally {
+                $this->checkpoint->release();
+            }
         }
     }
 
@@ -180,11 +235,28 @@ final class TaskGenerator
      * Restarts the reclaim window of a claimed run at the moment the run actually begins, for a
      * consumer that starts a run later than it took it.
      *
+     * A run claimed as the generator was drained may wait for a process slot, and the schedule
+     * can change hands or change under this process while it waits. Whether it is still this
+     * process's to plan is asked again here, under the lock the claim is then written under, so
+     * there is no moment between the answer and the start for another process to take the
+     * schedule over in. A run of a schedule that is no longer this process's is given back
+     * rather than started.
+     *
      * @return bool Whether the run is still this process's to start.
      */
     public function markStarted(TaskContext $context): bool
     {
-        return $this->checkpoint->markStarted($context->taskId, $context->triggeredAt, $this->clock->now());
+        return $this->checkpoint->exclusively(function () use ($context): bool {
+            $now = $this->clock->now();
+
+            if (!$this->ownLocked($now)) {
+                $this->release($context);
+
+                return false;
+            }
+
+            return $this->checkpoint->markStarted($context->taskId, $context->triggeredAt, $now);
+        });
     }
 
     /**
@@ -208,6 +280,153 @@ final class TaskGenerator
         // just given back in front of this scheduler too, rather than only in front of the next
         // process to read the state.
         $this->heap = null;
+    }
+
+    /**
+     * The claims this process found unresolved when a tick of it last took the schedule on,
+     * counted as {@see Checkpoint::unresolvedClaims()} counts them, and null once told. Taking
+     * a schedule over does not wait on any of them, so this is how what was found gets said.
+     *
+     * @return array{reclaimable: int, live: int, unknown: int, otherRevision: int}|null
+     */
+    public function claimsFoundOnTakeover(): ?array
+    {
+        $found = $this->foundOnTakeover;
+        $this->foundOnTakeover = null;
+
+        return $found;
+    }
+
+    /**
+     * Hands the schedule back for the next process to plan. Called once this one is done with
+     * it, after whatever it has recorded of the runs it handed out.
+     */
+    public function disown(): void
+    {
+        $this->ownership->release();
+        $this->owned = false;
+    }
+
+    /**
+     * When the process planning this schedule has to be heard from again, so a loop with
+     * nothing due before then wakes up to say so. Null for a schedule this process is not
+     * planning, and for one with no state to say it in.
+     */
+    public function renewOwnershipAt(): ?DateTimeImmutable
+    {
+        return $this->owned ? $this->ownership->renewAt($this->schedule->getReplaceOwnerAfter()) : null;
+    }
+
+    /**
+     * Whether the schedule has changed under this process since it took it on. Nothing more is
+     * planned once it has: what this process worked out came from a schedule the records no
+     * longer belong to.
+     */
+    public function isFenced(): bool
+    {
+        return $this->fenced;
+    }
+
+    /**
+     * Whether this schedule is this process's to plan, taking it on where it is free and
+     * saying so where it is still held.
+     *
+     * Asked before anything is planned, admitted or taken back, so that a second process
+     * started against one schedule plans nothing rather than every other tick of it. Asked by
+     * a caller holding the schedule lock, which is what keeps the answer true for as long as
+     * it is acted on.
+     */
+    private function ownLocked(DateTimeImmutable $now): bool
+    {
+        return $this->ownership->whileLocked(fn(): bool => $this->own($now));
+    }
+
+    private function own(DateTimeImmutable $now): bool
+    {
+        if ($this->fenced) {
+            return false;
+        }
+
+        $revision = $this->scheduleRevision();
+        $replaceAfter = $this->schedule->getReplaceOwnerAfter();
+
+        $status = $this->owned
+            ? $this->ownership->keep($revision, $now, $replaceAfter)
+            : $this->ownership->acquire($revision, $now, $replaceAfter);
+
+        $this->owned = OwnershipStatus::Held === $status;
+        $this->fenced = OwnershipStatus::Fenced === $status;
+
+        return $this->owned;
+    }
+
+    /**
+     * What the owner takes the schedule on with, which is not the per-tick revision the
+     * checkpoint counts.
+     *
+     * The revision the application gave the schedule, where it gave one. Otherwise the tasks
+     * in the order they were added, each as its identifier and its description, and the
+     * policies of the schedule that decide which runs are handed out and to whom. The
+     * identifiers alone would not do: a task named with `withId()` keeps its identifier when
+     * its trigger or the task to run changes, and a policy changes none of them.
+     */
+    private function scheduleRevision(): string
+    {
+        $revision = $this->schedule->getRevision();
+
+        if (null !== $revision) {
+            return ScheduleOwnership::revisionOf(['revision', $revision]);
+        }
+
+        $parts = [
+            'tasks',
+            $this->schedule->shouldProcessOnlyLastMissedRun() ? 'only-last-missed-run' : 'every-missed-run',
+            $this->schedule->getReclaimAfter()->format('P%yY%mM%dDT%hH%iM%sS'),
+            $this->schedule->getReplaceOwnerAfter()->format('P%yY%mM%dDT%hH%iM%sS'),
+        ];
+
+        foreach ($this->schedule->tasks() as $task) {
+            $id = $task->getId();
+            $parts[] = $id;
+            // A task cannot be replaced under its identifier in a schedule, only added.
+            $parts[] = $this->descriptions[$id] ??= $task->getDescription();
+        }
+
+        return ScheduleOwnership::revisionOf($parts);
+    }
+
+    /**
+     * What each task is claimed under, by its identifier: the revision a claim of one of its
+     * runs carries from then on.
+     *
+     * The revision the application gave the schedule, where it gave one: it has said that
+     * what was built from another is not the same, whatever the tasks look like. Otherwise
+     * the description of the task alone, and not the revision of the whole schedule, so that a
+     * run left behind by a crash is still due after a deploy that added or removed some other
+     * task, and is not after one that changed what this task runs or when.
+     *
+     * @return array<string, string>
+     */
+    private function taskRevisions(): array
+    {
+        if (!$this->schedule->isStateful()) {
+            return [];
+        }
+
+        $revision = $this->schedule->getRevision();
+        $revisions = [];
+
+        foreach ($this->schedule->tasks() as $task) {
+            $id = $task->getId();
+            $revisions[$id] = null !== $revision
+                ? ScheduleOwnership::revisionOf(['revision', $revision])
+                : $this->taskRevisions[$id] ??= ScheduleOwnership::revisionOf([
+                    'task',
+                    $this->descriptions[$id] ??= $task->getDescription(),
+                ]);
+        }
+
+        return $revisions;
     }
 
     /**

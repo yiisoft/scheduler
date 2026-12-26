@@ -5,6 +5,48 @@ application when you upgrade the package from one version to another.
 
 ## 1.0.0
 
+- A stateful schedule is now planned by one process at a time. Two `schedule:work` daemons over
+  one schedule and one shared state used to take alternate ticks of it; the second one now
+  plans nothing and waits for the first to stop. Nothing changes for `schedule:run` from cron,
+  which hands the schedule back as its tick ends, nor for servers that keep a state of their
+  own, which are each planning a schedule of their own as far as this goes. Where the alternating
+  behaviour was what you wanted, give each process a schedule of its own name.
+
+  This is a contract between the processes of one host, not failover between servers. A daemon
+  that was killed is replaced at once where the next process can see that it is gone, which
+  takes ext-posix and the same host, and one that is still there keeps its schedule however
+  long it has had nothing to do. A daemon that cannot be asked about, on a host without
+  ext-posix or on another server sharing the state, holds its schedule until the replacement
+  window runs out, a day by default. Set `Schedule::replaceOwnerAfter()` shorter where a faster
+  takeover is worth more than the certainty that the process is gone, keeping it longer than
+  the slowest tick.
+
+- A stateful schedule with no `Schedule::lock()` is now locked by a file in the temporary
+  directory of the system, a `Yiisoft\Scheduler\Lock\FileLock` named after the schedule. It
+  used to run with no lock at all, and two processes of one host could be in the same tick at
+  once; the second now skips that tick, as it does under any other lock, and with `--sequential`
+  the lock is held for as long as the tasks of the tick take. A scheduler that cannot open the
+  file fails with a `RuntimeException`. Two applications on one host that keep states of their
+  own and share a schedule name share the file as well: give each a lock of its own, for
+  example `->lock(new FileLock($path))`. A schedule given a lock is unaffected.
+
+- The checkpoint of a schedule is kept under its name with surrounding and doubled whitespace
+  taken out and in lower case, the same name its owner is found by. Nothing changes for a name
+  already written that way, `default` included. A checkpoint written under any other spelling
+  is still read by a process whose schedule is spelled exactly as it was then, for as long as
+  nothing has been written under the new key, and everything recorded from then on goes under
+  the new key. Keep the spelling through the upgrade: a process given another spelling of the
+  name does not find the old checkpoint and starts from now. Two schedules of one `Scheduler`
+  whose names differ only in whitespace or case are now refused as one name registered twice.
+
+- A claimed run now records the trigger and the task to run it was claimed under, or the
+  `Schedule::revision()` where one is set, and is taken back only by a process that has the
+  same. A run left claimed by a process that died used to be made again by whatever the task of
+  that identifier had become. It is now left in the record, unmade, when a task named with
+  `RecurringTask::withId()` was given another trigger or another task to run, or when the
+  schedule was given another revision. Claims written before the upgrade carry nothing of the
+  kind and are taken back as before.
+
 - `Schedule::lock()` takes a `Yiisoft\Scheduler\Lock\LockInterface` rather than a
   `Yiisoft\Mutex\MutexInterface`, so a schedule can be locked without installing yiisoft/mutex.
   Wrap an existing mutex: `->lock(new MutexLock($mutex))`. `Schedule::getMutex()` is renamed to

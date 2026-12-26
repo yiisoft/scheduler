@@ -19,10 +19,13 @@ final class InMemoryCache implements CacheInterface
     /** @var array<string, mixed> */
     private array $values = [];
     private bool $writesFail = false;
+    private ?int $failWritesAfter = null;
     private int $writes = 0;
     private ?int $maximumKeyLength = null;
     /** @var array<string, mixed> */
     private array $replaceOnRead = [];
+    /** @var array<string, callable(string): void> */
+    private array $whenTouched = [];
 
     /**
      * Makes every subsequent write report a failure, as a full or unavailable cache would.
@@ -30,6 +33,15 @@ final class InMemoryCache implements CacheInterface
     public function failWrites(): void
     {
         $this->writesFail = true;
+    }
+
+    /**
+     * Lets the next writes through and fails the ones after them, for a test that needs a
+     * write to land before the one it is about is refused.
+     */
+    public function failWritesAfter(int $writes): void
+    {
+        $this->failWritesAfter = $this->writes + $writes;
     }
 
     /**
@@ -51,9 +63,22 @@ final class InMemoryCache implements CacheInterface
         $this->replaceOnRead[$key] = $value;
     }
 
+    /**
+     * Calls back every time this one key is read, written or deleted on its own, with "get",
+     * "set" or "delete", before the cache does what it was asked. For a test about what else
+     * holds at the moment a value is touched.
+     *
+     * @param callable(string): void $callback
+     */
+    public function whenTouched(string $key, callable $callback): void
+    {
+        $this->whenTouched[$key] = $callback;
+    }
+
     public function get(string $key, mixed $default = null): mixed
     {
         $this->checkKey($key);
+        $this->touch($key, 'get');
 
         if (array_key_exists($key, $this->replaceOnRead)) {
             /** @var mixed $replacement */
@@ -68,8 +93,9 @@ final class InMemoryCache implements CacheInterface
     public function set(string $key, mixed $value, DateInterval|int|null $ttl = null): bool
     {
         $this->checkKey($key);
+        $this->touch($key, 'set');
 
-        if ($this->writesFail) {
+        if ($this->writesFail || (null !== $this->failWritesAfter && $this->writes >= $this->failWritesAfter)) {
             return false;
         }
 
@@ -90,6 +116,7 @@ final class InMemoryCache implements CacheInterface
     public function delete(string $key): bool
     {
         $this->checkKey($key);
+        $this->touch($key, 'delete');
 
         unset($this->values[$key]);
 
@@ -138,6 +165,13 @@ final class InMemoryCache implements CacheInterface
         $this->checkKey($key);
 
         return isset($this->values[$key]);
+    }
+
+    private function touch(string $key, string $operation): void
+    {
+        if (isset($this->whenTouched[$key])) {
+            ($this->whenTouched[$key])($operation);
+        }
     }
 
     private function checkKey(string $key): void
