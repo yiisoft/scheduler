@@ -285,6 +285,17 @@ final class Schedule
     }
 
     /**
+     * Whether the application named the revision with {@see revision()}, rather than leaving
+     * it to be worked out from the tasks.
+     *
+     * @internal
+     */
+    public function hasNamedRevision(): bool
+    {
+        return null !== $this->revision;
+    }
+
+    /**
      * @internal
      */
     public function getState(): ?CacheInterface

@@ -193,6 +193,8 @@ final class ConfigTest extends TestCase
         // A worker that ends at once without recording anything, which is enough to tell that
         // the task went to it rather than running here.
         $params['yiisoft/scheduler']['workerCommand'] = [PHP_BINARY, '-r', 'exit(5);'];
+        // Named, as it has to be for a task to go to a worker at all.
+        $params['yiisoft/scheduler']['revision'] = 'release-41';
 
         /** @var Closure(ContainerInterface): Scheduler $factory */
         $factory = $this->loadDefinitions($params)[Scheduler::class];

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Yiisoft\Scheduler\Tests;
 
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\RequiresPhpExtension;
 use PHPUnit\Framework\TestCase;
 use Psr\EventDispatcher\EventDispatcherInterface;
@@ -15,6 +16,7 @@ use Yiisoft\Scheduler\Event\FailureEvent;
 use Yiisoft\Scheduler\Event\PostRunEvent;
 use Yiisoft\Scheduler\Exception\RuntimeException as SchedulerRuntimeException;
 use Yiisoft\Scheduler\Handler\CallableTaskHandler;
+use Yiisoft\Scheduler\Handler\TaskHandlerInterface;
 use Yiisoft\Scheduler\Ledger\DbLedger;
 use Yiisoft\Scheduler\Ledger\ExecutionIdentity;
 use Yiisoft\Scheduler\Ledger\ExecutionOutcome;
@@ -23,12 +25,14 @@ use Yiisoft\Scheduler\Ledger\LaunchFact;
 use Yiisoft\Scheduler\RecurringTask;
 use Yiisoft\Scheduler\Schedule;
 use Yiisoft\Scheduler\Scheduler;
+use Yiisoft\Scheduler\TaskContext;
 use Yiisoft\Scheduler\Tests\Support\InMemoryCache;
 use Yiisoft\Scheduler\Tests\Support\TestClock;
 use Yiisoft\Scheduler\Tests\Support\TestLogger;
 use Yiisoft\Scheduler\Tests\Support\WorkerFixture;
 use Yiisoft\Scheduler\Worker\WorkerLauncher;
 use DateTimeImmutable;
+use DateTimeZone;
 
 use function chmod;
 use function dirname;
@@ -47,6 +51,7 @@ use function posix_kill;
 use function rmdir;
 use function sprintf;
 use function str_repeat;
+use function substr_count;
 use function substr;
 use function sys_get_temp_dir;
 use function uniqid;
@@ -167,6 +172,42 @@ final class WorkerProcessTest extends TestCase
         $this->assertSame('01:01 +01:00', $this->read('zoned'));
     }
 
+    /**
+     * @return iterable<string, array{string, string}>
+     */
+    public static function triggersAndPlannerTimezones(): iterable
+    {
+        foreach (['fixed-step', 'callback'] as $scenario) {
+            foreach (['Asia/Tokyo', '+05:30', 'America/New_York'] as $timezone) {
+                yield "$scenario, $timezone" => [$scenario, $timezone];
+            }
+        }
+    }
+
+    #[DataProvider('triggersAndPlannerTimezones')]
+    public function testWorkerSeesBothDatesOfTheContextAsThePlannerDid(string $scenario, string $timezone): void
+    {
+        $format = 'Y-m-d\TH:i:s.uP e';
+        $clock = new TestClock(new DateTimeImmutable('2026-06-01 10:00:00', new DateTimeZone($timezone)));
+        $scheduler = $this->scheduler($scenario, $clock);
+        $planned = [];
+
+        // Collected in the planner, with the context the planner made for the run.
+        $scheduler->getSchedules()['default']->after(static function (TaskContext $context) use (&$planned, $format): void {
+            $planned[] = $context->triggeredAt->format($format) . ' | ' . $context->nextTriggerAt?->format($format);
+        });
+
+        $scheduler->tick();
+        $clock->advance('+1 hour');
+        $scheduler->tick(true);
+        $this->drain($scheduler);
+
+        $this->assertCount(1, $planned);
+        // Both dates are there, and in the timezone of the planner.
+        $this->assertSame(2, substr_count($planned[0], ' ' . $timezone));
+        $this->assertSame($planned, $this->lines('dates'));
+    }
+
     public function testRunClaimedByAnotherPlannerReachesNoListener(): void
     {
         $clock = new TestClock();
@@ -226,6 +267,7 @@ final class WorkerProcessTest extends TestCase
         $clock = new TestClock();
         $dispatcher = $this->dispatcher(ignore: true);
         $schedule = (new Schedule())
+            ->revision(WorkerFixture::REVISION)
             ->ledger($this->ledger())
             ->stateful(new InMemoryCache())
             ->task(RecurringTask::cron('* * * * *', static fn() => null)->withId(str_repeat('x', 300)));
@@ -388,9 +430,9 @@ final class WorkerProcessTest extends TestCase
         $clock = new TestClock();
         $dispatcher = $this->dispatcher(ignore: true);
 
-        // The planner admits under a schedule the worker will not rebuild: one more task.
+        // The planner admits under a revision the worker does not build its schedule at.
         $schedule = WorkerFixture::schedule('state', $this->dir)
-            ->task(RecurringTask::cron('0 0 1 1 *', static fn() => null)->withId('added'))
+            ->revision('another')
             ->ledger($this->ledger())
             ->stateful(new InMemoryCache());
         $scheduler = new Scheduler([$schedule], new CallableTaskHandler(), $clock, $dispatcher, null, $this->launcher('state'));
@@ -836,6 +878,49 @@ final class WorkerProcessTest extends TestCase
             ExecutionOutcome::Done,
             $ledger->find(new ExecutionIdentity('default', 'state', $clock->now()))?->outcome,
         );
+    }
+
+    public function testAScheduleWithoutANamedRevisionHasItsTasksRunHere(): void
+    {
+        $clock = new TestClock();
+        $logger = $this->logger();
+        $handler = new class implements TaskHandlerInterface {
+            /** @var list<mixed> */
+            public array $handled = [];
+
+            public function handle(mixed $task, TaskContext $context): mixed
+            {
+                $this->handled[] = $task;
+
+                return null;
+            }
+        };
+
+        // Two deployments of one schedule. The code behind the command may have changed from
+        // one to the other, and the revision worked out from the tasks is the same for both.
+        $deployed = static fn(): Schedule => (new Schedule())->task(RecurringTask::cron('* * * * *', 'app:report'));
+        $this->assertSame($deployed()->getRevision(), $deployed()->getRevision());
+
+        $schedule = $deployed()->ledger($this->ledger())->stateful(new InMemoryCache());
+        $scheduler = new Scheduler([$schedule], $handler, $clock, null, $logger, $this->launcher('state'));
+
+        $scheduler->tick();
+
+        foreach ([1, 2] as $_) {
+            $clock->advance('+1 minute');
+            $this->assertSame(1, $scheduler->tick(true));
+            $this->assertFalse($scheduler->hasRunningChildren(), 'a worker of another deployment would run it');
+        }
+
+        $this->assertSame(['app:report', 'app:report'], $handler->handled);
+        $this->assertCount(1, $logger->warnings);
+        $this->assertStringContainsString('Name the deployment with Schedule::revision()', $logger->warnings[0]);
+
+        $record = $this->ledger()->find(new ExecutionIdentity('default', $schedule->tasks()[0]->getId(), $clock->now()));
+
+        $this->assertNotNull($record);
+        $this->assertSame(ExecutionOutcome::Done, $record->outcome);
+        $this->assertSame(LaunchFact::ProvenNotStarted, $record->launch);
     }
 
     public function testARelativeWorkerProgramIsLookedForWhereTheWorkerIsStarted(): void

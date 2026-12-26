@@ -179,11 +179,11 @@ php yii schedule:work
 ```
 
 The daemon sleeps until the next scheduled run instead of polling on a fixed interval. Given a
-worker command and a ledger (see [Worker processes](#worker-processes)), it starts a fresh worker
-process per due task, so tasks sharing a due time run in parallel instead of blocking one
-another. Without either, it runs due tasks one after another and says so once in the log. Pass
-`--sequential` to run them one after another anyway, or `--max-processes` to cap how many run at
-once.
+worker command, a ledger and a named revision (see [Worker processes](#worker-processes)), it
+starts a fresh worker process per due task, so tasks sharing a due time run in parallel instead
+of blocking one another. Without one of them, it runs due tasks one after another and says so
+once in the log. Pass `--sequential` to run them one after another anyway, or `--max-processes`
+to cap how many run at once.
 
 A failing task does not stop the daemon: the failure goes to the `FailureEvent` listeners
 and to the log as an error, while the other tasks carry on. Make sure the application has a
@@ -296,8 +296,11 @@ process that made it, so a worker would find it empty and refuse every run: a sc
 one has its tasks run one after another in the daemon instead, with a warning.
 
 A worker runs an occurrence only where the schedule it loads has the revision the occurrence
-was admitted under. Name the deployment with `$schedule->revision()` to make that mean the
-deployed code, rather than the task definitions the schedule can see of itself: see
+was admitted under, and that has to mean the deployed code. Name the deployment with
+`$schedule->revision()`, in the daemon and in the worker alike. A revision left to be worked
+out from the tasks does not change with the code behind a command name or a closure, so a
+worker of a new deployment would run what an older one admitted: a schedule without a named
+revision has its tasks run one after another in the daemon instead, with a warning. See
 [the execution ledger](#the-execution-ledger).
 
 A task that runs in the daemon itself, because the tick was not concurrent or the schedule has
@@ -309,12 +312,14 @@ recovery and work the ledger already has an outcome for is not done a second tim
 `SIGCHLD` handler, which could land inside a ledger transaction. `schedule:work` has its
 handler do no more than wake the loop.
 
-With the Yii configuration, register a ledger in the container and set the command:
+With the Yii configuration, register a ledger in the container, set the command and name the
+revision:
 
 ```php
 // config/params.php
 'yiisoft/scheduler' => [
     'workerCommand' => ['/usr/bin/php', '-d', 'memory_limit=512M', '/app/yii', 'schedule:worker'],
+    'revision' => $releaseTag,
 ],
 
 // config/di.php
@@ -343,11 +348,12 @@ exit($worker->run(
 ));
 ```
 
-and the daemon is given the command that runs it:
+and the daemon is given the command that runs it, with a schedule at the revision the worker
+builds its own at:
 
 ```php
 $scheduler = new Scheduler(
-    [$schedule->ledger($ledger)],
+    [$schedule->ledger($ledger)->revision($releaseTag)],
     $handler,
     $clock,
     $dispatcher,

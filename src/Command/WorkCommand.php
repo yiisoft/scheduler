@@ -26,9 +26,9 @@ use const SIGTERM;
 
 /**
  * Runs the scheduler as a daemon, sleeping until the next scheduled run instead of polling
- * on a fixed interval. Given a worker command and a ledger, each due task runs in a fresh
- * worker process of its own, so tasks sharing a due time start together instead of blocking
- * one another, up to the limit --max-processes sets.
+ * on a fixed interval. Given a worker command, a ledger and a named revision, each due task
+ * runs in a fresh worker process of its own, so tasks sharing a due time start together
+ * instead of blocking one another, up to the limit --max-processes sets.
  */
 #[AsCommand('schedule:work', 'Runs the scheduler as a long-running process.')]
 final class WorkCommand extends Command implements SignalableCommandInterface

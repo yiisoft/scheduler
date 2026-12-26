@@ -51,8 +51,9 @@ use function usleep;
  *
  * Use tick() for a single pass (e.g. from a system cron entry) or run() for a daemon loop.
  * The daemon loop sleeps until the next scheduled run instead of polling on a fixed interval
- * and, given a {@see WorkerLauncher} and a schedule with a ledger, starts a fresh worker process
- * per due task so tasks sharing a due time start together instead of blocking one another.
+ * and, given a {@see WorkerLauncher} and a schedule with a ledger and a revision named with
+ * {@see Schedule::revision()}, starts a fresh worker process per due task so tasks sharing a due
+ * time start together instead of blocking one another.
  */
 final class Scheduler
 {
@@ -123,8 +124,9 @@ final class Scheduler
      * A task failure that no listener ignored does not stop the tick: the remaining due tasks
      * still run, and the first such failure is thrown once they did.
      *
-     * @param bool $concurrent Start a worker process per due task. Needs a {@see WorkerLauncher}
-     * and a ledger on the schedule, otherwise tasks run one after another with a warning. A task
+     * @param bool $concurrent Start a worker process per due task. Needs a {@see WorkerLauncher},
+     * and on the schedule a ledger and a revision named with {@see Schedule::revision()},
+     * otherwise tasks run one after another with a warning. A task
      * failure surfaces when the worker is collected, and PostRunEvent's result is null. A task
      * whose previous run is still going is skipped.
      * @param int|null $maxProcesses The most task processes to have running at once, null for
@@ -269,7 +271,8 @@ final class Scheduler
      *
      * @param float $sleepSeconds The fallback sleep when no task has a pending run.
      * @param bool $concurrent Start a worker process per due task (see tick()). Falls back to
-     * sequential execution without a worker launcher, or for a schedule without a ledger.
+     * sequential execution without a worker launcher, or for a schedule without a ledger or
+     * without a revision named with {@see Schedule::revision()}.
      * @param int|null $maxProcesses The most task processes to have running at once (see
      * tick()), null for no limit.
      */
@@ -668,7 +671,8 @@ final class Scheduler
     }
 
     /**
-     * Starts a claimed run in a worker, or runs it here when the schedule has no ledger. Events
+     * Starts a claimed run in a worker, or runs it here when the schedule has no ledger a worker
+     * can read or no revision the application named. Events
      * and listeners run in the planner.
      */
     private function startTask(RecurringTask $task, TaskContext $context, ?Throwable &$failure): void
@@ -687,6 +691,26 @@ final class Scheduler
                     . ' can read from a process of its own to check its run against, and the schedule has %s.',
                     $context->scheduleName,
                     null === $ledger ? 'none' : 'one kept in memory',
+                ),
+            );
+
+            $this->runInline($task, $context, $failure);
+
+            return;
+        }
+
+        // A worker runs an occurrence where the schedule it loads has the revision the
+        // occurrence was admitted under. One worked out from the tasks stays what it was when
+        // the code behind a command name or a closure changes, so a worker of a new deployment
+        // would run what an older one admitted.
+        if (!$generator->getSchedule()->hasNamedRevision()) {
+            $this->warnOnce(
+                'revision:' . $context->scheduleName,
+                sprintf(
+                    'Running the tasks of schedule "%s" one after another: a worker process checks its run'
+                    . ' against the revision of the schedule, and this one is worked out from the tasks, which'
+                    . ' does not change with the code behind them. Name the deployment with Schedule::revision().',
+                    $context->scheduleName,
                 ),
             );
 

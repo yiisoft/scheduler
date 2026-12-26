@@ -4,10 +4,12 @@ declare(strict_types=1);
 
 namespace Yiisoft\Scheduler\Tests\Support;
 
+use DateTimeImmutable;
 use RuntimeException;
 use Yiisoft\Scheduler\RecurringTask;
 use Yiisoft\Scheduler\Schedule;
 use Yiisoft\Scheduler\TaskContext;
+use Yiisoft\Scheduler\Trigger\CallbackTrigger;
 
 use function cli_get_process_title;
 use function file_exists;
@@ -28,6 +30,9 @@ use const SIGTERM;
  */
 final class WorkerFixture
 {
+    /** The revision the planner of a test and its workers both name. */
+    public const REVISION = 'fixture';
+
     /** Set in the planner only; a worker that sees it inherited the planner's memory. */
     public static ?string $plannerState = null;
 
@@ -45,6 +50,24 @@ final class WorkerFixture
             file_put_contents("$dir/$file", $line . "\n", FILE_APPEND | LOCK_EX);
         };
 
+        // Named, as a schedule has to be for its tasks to go to workers.
+        return self::tasks($scenario, $dir, $log, $wait)->revision(self::REVISION);
+    }
+
+    /** Both dates of a context, with the timezone each is in. */
+    private static function dates(TaskContext $context): string
+    {
+        $format = 'Y-m-d\TH:i:s.uP e';
+
+        return $context->triggeredAt->format($format) . ' | ' . $context->nextTriggerAt?->format($format);
+    }
+
+    /**
+     * @param callable(string, string): void $log
+     * @param callable(string, float=): void $wait
+     */
+    private static function tasks(string $scenario, string $dir, callable $log, callable $wait): Schedule
+    {
         return match ($scenario) {
             // Each waits for the other, so they only finish when run in parallel.
             'parallel' => (new Schedule())->task(
@@ -70,6 +93,25 @@ final class WorkerFixture
                 RecurringTask::cron('* * * * *', static function (TaskContext $context) use ($log): void {
                     $log('zoned', $context->triggeredAt->format('H:i P'));
                 }, 'Europe/Skopje')->withId('zoned'),
+            ),
+            // Asks nothing of a timezone itself: its dates are in the one of the date it is given.
+            'fixed-step' => (new Schedule())->task(
+                RecurringTask::every(3600, static function (TaskContext $context) use ($log): void {
+                    $log('dates', self::dates($context));
+                })->withId('fixed-step'),
+            ),
+            // The next full hour of the timezone of the date it is given.
+            'callback' => (new Schedule())->task(
+                RecurringTask::trigger(
+                    new CallbackTrigger(
+                        static fn(DateTimeImmutable $date): DateTimeImmutable => $date
+                            ->setTime((int) $date->format('G'), 0)
+                            ->modify('+1 hour'),
+                    ),
+                    static function (TaskContext $context) use ($log): void {
+                        $log('dates', self::dates($context));
+                    },
+                )->withId('callback'),
             ),
             'title' => (new Schedule())->task(
                 RecurringTask::cron('* * * * *', static function () use ($log): void {
