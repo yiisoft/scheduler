@@ -166,12 +166,15 @@ final class DbLedger implements LedgerCommandInterface, LedgerQueryInterface
         DateTimeImmutable $at,
     ): TransitionResult {
         // Claimed once. Both planners that admitted this occurrence hold the authority
-        // admission handed out, so the phase is what tells them apart.
+        // admission handed out, so the phase is what tells them apart. Not while the record
+        // holds the process of the attempt before: the launch this claim is for would be
+        // refused its receipt, and by then its worker would be running.
         return $this->transition(
             $identity,
             $authority,
             true,
-            static fn(ExecutionRecord $record): bool => ExecutionPhase::Admitted === $record->phase,
+            static fn(ExecutionRecord $record): bool => ExecutionPhase::Admitted === $record->phase
+                && !$record->holdsProcess(),
             static fn(): array => [
                 'phase' => ExecutionPhase::Claimed->value,
                 'claimed_at' => self::writeDate($at),
@@ -341,6 +344,17 @@ final class DbLedger implements LedgerCommandInterface, LedgerQueryInterface
             'and',
             ['unresolved' => true],
             ['not', ['process_host' => null]],
+        ]);
+    }
+
+    public function occupying(string $source, int $limit, ?ExecutionIdentity $after = null): array
+    {
+        // Open rows only, as above: a claim is never terminal and a process still held keeps
+        // its row open, so the index skips the finished history here too.
+        return $this->page($source, $limit, $after, [
+            'and',
+            ['unresolved' => true],
+            ['or', ['not', ['process_host' => null]], ['phase' => ExecutionPhase::Claimed->value]],
         ]);
     }
 

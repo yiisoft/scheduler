@@ -46,7 +46,12 @@ interface LedgerCommandInterface
      * two planners reaching one occurrence resolve. The loser is told so and leaves it alone.
      *
      * A later attempt claims again, because {@see reauthorize()} puts the record back where a
-     * claim is allowed from.
+     * claim is allowed from. It is refused with {@see TransitionStatus::PhaseNotAllowed} for as
+     * long as the record still holds the process the attempt before it started: a record holds
+     * one process, so the receipt of the new launch would be refused after its worker had been
+     * started. The refusal carries the record, admitted and holding a process, which is how
+     * the caller tells this from a claim another planner took, and the claim is accepted once
+     * {@see releaseProcess()} has given the process up.
      */
     public function claim(
         ExecutionIdentity $identity,

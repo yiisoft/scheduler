@@ -23,6 +23,8 @@ catch-up, overlap prevention and failure handling included.
   by hand or built a field at a time (`RecurringTask::daily()->at('05:00')`)
 - Tasks as callables, console commands, or queue messages (via [yiisoft/queue](https://github.com/yiisoft/queue))
 - Catch-up of missed runs and crash-resume through persisted checkpoints (any PSR-16 cache)
+- Per-task overlap policy and per-source execution capacity, decided from the execution ledger
+  so a restart does not forget what is running
 - Overlap prevention across processes through any lock, with an adapter for [yiisoft/mutex](https://github.com/yiisoft/mutex)
 - PSR-14 events and per-schedule listeners (before / after / onFailure)
 - `schedule:run` (single tick, for system cron), `schedule:work` (daemon), `schedule:list` commands
@@ -198,7 +200,10 @@ A few things to know about the forked mode:
   no destructors, no `register_shutdown_function` callbacks, its own included, so a task that
   needs to clean up after itself should do so before it returns;
 - a task whose previous run is still going is skipped instead of being started a second time,
-  so one that takes longer than its own interval cannot pile up a process per due time.
+  so one that takes longer than its own interval cannot pile up a process per due time. A task
+  that wants the opposite says so, and a schedule with a ledger also answers from what other
+  planners started and from before a restart: see
+  [below](#overlapping-runs-and-the-room-to-run-them).
   `--max-processes` caps the total as well: once that many are running, the next due task
   waits for a slot instead of being started alongside them;
 - stopping the daemon asks the running tasks to stop with `SIGTERM` and waits five seconds for
@@ -430,18 +435,98 @@ other end of the same rule: a claim made on another server is only ever taken ba
 window, because a process of another host cannot be asked about, so a server that dies mid-run
 leaves its run waiting the whole window rather than being picked up at once.
 
+## Overlapping runs and the room to run them
+
+A run due while an earlier run of the same task is still going is skipped, so a task slower
+than its own interval does not pile up a process per due time. A task doing independent work
+wants the opposite, and says so:
+
+```php
+use Yiisoft\Scheduler\Overlap;
+
+$schedule
+    // Two imports of different files have nothing to wait for.
+    ->task(RecurringTask::everyMinute()->run($import)->withOverlap(Overlap::Allow))
+    // A report that takes twenty minutes is made once, however often it is due.
+    ->task(RecurringTask::everyFiveMinutes()->run($report)->withOverlap(Overlap::Skip));
+```
+
+`$schedule->overlap(Overlap::Allow)` answers for every task that has not answered for itself.
+A skipped run is recorded as skipped and the schedule moves past it, because skipping it is a
+decision about that occurrence rather than a failure to reach it.
+
+How many executions of one schedule may hold a process at once is the schedule's own:
+
+```php
+$schedule->capacity(4);
+```
+
+A run due with no room left is given back rather than recorded. Nothing moves past it, and the
+next tick offers it again — which is the difference between the two decisions above: the task's
+answer settles an occurrence, while a full source only delays one. `schedule:work` does not ask
+again at once: it leaves the schedule alone for a second, then two, doubling up to thirty for as
+long as it is turned away, and asks straight away when one of its own task processes finishes.
+Its other schedules are not kept waiting meanwhile.
+
+Both questions are answered from [the ledger](#the-execution-ledger) where there is one, so
+the answers take in more than this process. An execution that holds a process holds it until
+the ledger is told the process is gone, so a planner that was restarted still sees the work its
+predecessor started, and so does a planner on another host. Capacity comes back when the
+execution gives the process up, and not when a planner stops or a worker is seen to exit.
+
+Without a ledger a schedule can only answer from the runs this process started, which is what
+it has always answered from, and a restart forgets them. A ledger has to be readable for the
+same reason: `Schedule::ledger()` reads the executions through the same object when it answers
+`LedgerQueryInterface`, takes a second one when the two are separate, and refuses a ledger that
+comes with neither.
+
+An execution counts from the moment a planner takes the right to launch it rather than from the
+moment its process exists, because the gap between the two is where a planner dies and leaves a
+worker nobody wrote down. It stops counting when the execution gives its process up.
+
+Between planners running at the same time both answers are best effort. A planner reads what
+is under way and then claims the one occurrence it is deciding; nothing reserves the room or
+the task across occurrences. Two planners reading at the same moment therefore see the same
+executions, and
+
+- may both take the last room of a source, which then runs one more than its capacity;
+- may each start a different occurrence of a task set to `Overlap::Skip`, which then overlaps
+  itself.
+
+What the ledger does settle is one occurrence at a time: a claim is taken once, so two planners
+never start the same run. A capacity is how much work a source starts, not a lock, and
+`Overlap::Skip` is a planner not starting what it can see running. A source that needs either
+to hold strictly is planned from one process at a time.
+
+A planner counts what it knows for itself beside what it read: a task process it started and
+has not collected counts even where the read does not show it yet, and one it has collected and
+given back does not count although the read still does. That is what keeps a replica that is
+behind from costing a slot or giving one away.
+
+A read that stops at a thousand executions under way has not seen the rest. The source then has
+no room, and a task set to `Overlap::Skip` that was not among the thousand is left due rather
+than recorded as skipped, because nothing says whether it is running.
+
+Capacity and `--max-processes` are different questions. The capacity is of the source: how many
+executions of this schedule may be going at once, wherever they are. `--max-processes` is this
+daemon's own budget: how many task processes it runs at a time, across all of its schedules.
+A run that the budget turns away waits for a slot; a run that the capacity turns away is left
+due.
+
 ## The execution ledger
 
 The checkpoint records how far the schedule got. The ledger is a record of each execution:
 when it was admitted, which attempt holds it, whether a process was started, and what the work
 came to.
 
-That is what the ledger can hold, and more than the scheduler writes to it yet. Giving a
-schedule a ledger turns on admission: the record of an occurrence is written, with the revision
-it was admitted under, before the occurrence is emitted. The scheduler does not yet claim an
-execution, record its launch or its outcome, or read the ledger back after a restart; those are
-the parts of `LedgerCommandInterface` and `LedgerQueryInterface` the work that follows is built
-on, and they are there, with their contract tests, so that it has something settled to build on.
+That is what the ledger can hold, and more than the scheduler does with it yet. With a ledger
+the scheduler writes the record of an occurrence, with the revision it was admitted under,
+before the occurrence is emitted; it claims the occurrence before it starts, skips or runs it;
+it records which process it launched, what the run came to, and that the process was given up;
+and it reads what is under way to decide [overlap and capacity](#overlapping-runs-and-the-room-to-run-them).
+It does not yet recover what a planner that died left unfinished: nothing reauthorizes an
+execution or acts on one whose launch was never resolved, which is what those parts of
+`LedgerCommandInterface` and `LedgerQueryInterface` are there for.
 
 ```php
 $schedule = (new Schedule())

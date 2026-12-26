@@ -130,6 +130,57 @@ abstract class LedgerContractTestCase extends TestCase
         $this->assertSame([], $ledger->unresolved($identity->source, 10));
     }
 
+    public function testWhatIsUnderWayIsTheClaimedAndTheOnesHoldingAProcess(): void
+    {
+        $ledger = $this->ledger();
+
+        // Only admitted: work the source owes, which nobody has taken on.
+        $owed = $this->identity(taskId: 'owed');
+        $ledger->admit($owed, 'rev-1', $this->at(), $this->at('+1 hour'));
+
+        // Claimed, with nothing said of a launch yet.
+        $claimed = $this->identity(taskId: 'claimed');
+        $record = $ledger->admit($claimed, 'rev-1', $this->at(), $this->at('+1 hour'));
+        $ledger->claim($claimed, $record->authority, $this->at());
+
+        // Claimed, and then proven not to have started anything.
+        $unstarted = $this->identity(taskId: 'unstarted');
+        $record = $ledger->admit($unstarted, 'rev-1', $this->at(), $this->at('+1 hour'));
+        $ledger->claim($unstarted, $record->authority, $this->at());
+        $ledger->recordLaunch($unstarted, $record->authority, LaunchFact::ProvenNotStarted, null, $this->at());
+
+        // Finished, and still holding the process that did the work.
+        $held = $this->identity(taskId: 'held');
+        $record = $ledger->admit($held, 'rev-1', $this->at(), $this->at('+1 hour'));
+        $ledger->claim($held, $record->authority, $this->at());
+        $ledger->recordLaunch($held, $record->authority, LaunchFact::Started, $this->process(), $this->at());
+        $ledger->recordOutcome($held, $record->authority, ExecutionOutcome::Done, $this->at());
+
+        // Finished, with the process given back.
+        $released = $this->identity(taskId: 'released');
+        $record = $ledger->admit($released, 'rev-1', $this->at(), $this->at('+1 hour'));
+        $ledger->claim($released, $record->authority, $this->at());
+        $ledger->recordLaunch($released, $record->authority, LaunchFact::Started, $this->process(), $this->at());
+        $ledger->recordOutcome($released, $record->authority, ExecutionOutcome::Done, $this->at());
+        $ledger->releaseProcess($released, $record->authority, $this->process(), new ProcessObservation(0), $this->at());
+
+        $found = [];
+
+        foreach ($ledger->occupying('default', 10) as $occupying) {
+            $found[] = $occupying->identity->taskId;
+        }
+
+        sort($found);
+
+        $this->assertSame(['claimed', 'held'], $found);
+        $this->assertSame([], $ledger->occupying('another', 10));
+
+        $first = $ledger->occupying('default', 1);
+
+        $this->assertCount(1, $first);
+        $this->assertCount(1, $ledger->occupying('default', 1, $first[0]->identity), 'a page is continued from its last record');
+    }
+
     public function testAnUnknownLaunchStaysEligibleForRecovery(): void
     {
         // The one that must not be read as either of its neighbours: the work may be running.
@@ -398,6 +449,31 @@ abstract class LedgerContractTestCase extends TestCase
 
         $this->assertSame(TransitionStatus::PhaseNotAllowed, $again->status);
         $this->assertSame(4242, $ledger->find($identity)?->process?->pid);
+    }
+
+    public function testAnotherAttemptIsNotClaimedWhileTheOneBeforeHoldsItsProcess(): void
+    {
+        $ledger = $this->ledger();
+        $identity = $this->identity();
+
+        $record = $ledger->admit($identity, 'rev-1', $this->at(), $this->at('+1 hour'));
+        $ledger->claim($identity, $record->authority, $this->at());
+        $ledger->recordLaunch($identity, $record->authority, LaunchFact::Started, $this->process(), $this->at());
+
+        $second = $ledger->reauthorize($identity, $record->authority, $this->at('+1 minute'))->record?->authority;
+
+        $this->assertNotNull($second);
+
+        $held = $ledger->claim($identity, $second, $this->at('+1 minute'));
+
+        $this->assertSame(TransitionStatus::PhaseNotAllowed, $held->status);
+        $this->assertSame(ExecutionPhase::Admitted, $held->record?->phase, 'which is how it is told from a claim taken');
+        $this->assertTrue($held->record->holdsProcess());
+        $this->assertNull($ledger->find($identity)?->claimedAt);
+
+        $ledger->releaseProcess($identity, $second, $this->process(), new ProcessObservation(null, 9), $this->at('+2 minutes'));
+
+        $this->assertTrue($ledger->claim($identity, $second, $this->at('+2 minutes'))->isAccepted());
     }
 
     public function testAnotherAttemptKeepsTheProcessTheOneBeforeStarted(): void

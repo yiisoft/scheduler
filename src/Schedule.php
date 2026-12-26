@@ -11,6 +11,7 @@ use Yiisoft\Scheduler\Lock\LockInterface;
 use Yiisoft\Scheduler\Lock\MutexLock;
 use Throwable;
 use Yiisoft\Scheduler\Ledger\LedgerCommandInterface;
+use Yiisoft\Scheduler\Ledger\LedgerQueryInterface;
 
 use function array_key_exists;
 use function is_int;
@@ -28,6 +29,9 @@ final class Schedule
     private ?LockInterface $lock = null;
     private ?CacheInterface $state = null;
     private ?LedgerCommandInterface $ledger = null;
+    private ?LedgerQueryInterface $ledgerQueries = null;
+    private ?Overlap $overlap = null;
+    private ?int $capacity = null;
     private ?string $revision = null;
     private bool $onlyLastMissedRun = false;
     private ?DateInterval $reclaimAfter = null;
@@ -97,10 +101,79 @@ final class Schedule
      * Separate from the checkpoint, which records how far the schedule got. With a ledger, no
      * occurrence is emitted before its record is written, so a process that dies between the
      * two leaves work the ledger knows about rather than work nothing remembers.
+     *
+     * The executions are read back through the same object where it answers
+     * {@see LedgerQueryInterface}, and through the second one where the two are separate: an
+     * application writing its executions through one service and reading them from a replica
+     * gives both. One of the two has to be there. A ledger that could only be written to would
+     * leave {@see Admission} deciding overlap and capacity from the runs of this process alone
+     * while the schedule says they are decided from the ledger, and would leave nobody able to
+     * tell which attempt holds an execution.
      */
-    public function ledger(LedgerCommandInterface $ledger): static
+    public function ledger(LedgerCommandInterface $ledger, ?LedgerQueryInterface $queries = null): static
     {
+        $queries ??= $ledger instanceof LedgerQueryInterface ? $ledger : null;
+
+        if (null === $queries) {
+            throw new Exception\LogicException(sprintf(
+                'The ledger of a schedule has to be read as well as written: "%s" does not implement "%s", so give'
+                . ' what does as the second argument.',
+                $ledger::class,
+                LedgerQueryInterface::class,
+            ));
+        }
+
         $this->ledger = $ledger;
+        $this->ledgerQueries = $queries;
+
+        return $this;
+    }
+
+    /**
+     * Sets what becomes of a run of a task that is due while an earlier one is still going,
+     * for every task of this schedule that does not say for itself.
+     *
+     * Without a ledger the question is answered from the runs this process started, which is
+     * all a schedule remembering nothing can answer from. With one it is answered from the
+     * executions the ledger says are under way, so a run started before a restart, or by
+     * another planner, is seen as well.
+     *
+     * Seen, not locked out: two planners deciding different occurrences of one task at the same
+     * moment both read that it is not running, and both start it. See {@see Admission}.
+     */
+    public function overlap(Overlap $overlap): static
+    {
+        $this->overlap = $overlap;
+
+        return $this;
+    }
+
+    /**
+     * Sets how many executions of this schedule may hold a process at once.
+     *
+     * The capacity is of the source rather than of a task: it is the room the application has
+     * for the work of this schedule, which the tasks share. A run due with no room left is
+     * given back rather than recorded, so nothing moves past it and the next tick offers it
+     * again.
+     *
+     * Counted from the ledger where there is one, so an execution holding a process survives
+     * the planner that started it: capacity comes back when the execution gives the process up,
+     * and not when a planner stops or a worker is seen to exit.
+     *
+     * Two planners reading at the same moment may both take the last room, so the capacity is
+     * how much work a source starts and not a limit it can never pass. See {@see Admission}.
+     *
+     * @param int $capacity How many at once, at least one.
+     */
+    public function capacity(int $capacity): static
+    {
+        if ($capacity < 1) {
+            throw new Exception\LogicException(
+                sprintf('The capacity of a schedule is at least one execution, %d given.', $capacity),
+            );
+        }
+
+        $this->capacity = $capacity;
 
         return $this;
     }
@@ -243,6 +316,33 @@ final class Schedule
     public function getLedger(): ?LedgerCommandInterface
     {
         return $this->ledger;
+    }
+
+    /**
+     * The ledger to read the executions of this schedule from, where it can be read.
+     */
+    public function getLedgerQueries(): ?LedgerQueryInterface
+    {
+        return $this->ledgerQueries;
+    }
+
+    /**
+     * What this task says about overlapping itself, or what the schedule says for it.
+     *
+     * Skip is the answer where neither says, which is what a schedule has always done.
+     */
+    public function overlapOf(RecurringTask $task): Overlap
+    {
+        return $task->getOverlap() ?? $this->overlap ?? Overlap::Skip;
+    }
+
+    /**
+     * How many executions of this schedule may hold a process at once, or null for no limit of
+     * its own.
+     */
+    public function getCapacity(): ?int
+    {
+        return $this->capacity;
     }
 
     /**

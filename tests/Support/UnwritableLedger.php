@@ -13,13 +13,14 @@ use Yiisoft\Scheduler\Ledger\ExecutionRecord;
 use Yiisoft\Scheduler\Ledger\LaunchDescription;
 use Yiisoft\Scheduler\Ledger\LaunchFact;
 use Yiisoft\Scheduler\Ledger\LedgerCommandInterface;
+use Yiisoft\Scheduler\Ledger\LedgerQueryInterface;
 use Yiisoft\Scheduler\Ledger\ProcessObservation;
 use Yiisoft\Scheduler\Ledger\TransitionResult;
 
 /**
  * A ledger that cannot write, which is how a store that is down behaves.
  */
-final class UnwritableLedger implements LedgerCommandInterface
+final class UnwritableLedger implements LedgerCommandInterface, LedgerQueryInterface
 {
     public function admit(
         ExecutionIdentity $identity,
@@ -73,5 +74,25 @@ final class UnwritableLedger implements LedgerCommandInterface
         DateTimeImmutable $at,
     ): TransitionResult {
         throw new RuntimeException('The ledger could not be written to.');
+    }
+
+    public function find(ExecutionIdentity $identity): ?ExecutionRecord
+    {
+        return null;
+    }
+
+    public function unresolved(string $source, int $limit, ?ExecutionIdentity $after = null): array
+    {
+        return [];
+    }
+
+    public function holdingProcess(string $source, int $limit, ?ExecutionIdentity $after = null): array
+    {
+        return [];
+    }
+
+    public function occupying(string $source, int $limit, ?ExecutionIdentity $after = null): array
+    {
+        return [];
     }
 }
